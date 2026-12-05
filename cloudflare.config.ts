@@ -3,7 +3,7 @@ import { bindings, defineConfig, defineContainer, exports } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 const workspace = defineContainer({
-  name: "exp-olo-next-workspace",
+  name: "exp-olo-lint-workspace",
   schedulingPolicy: "durable-object",
   images: { base: { dockerfile: "./image/Dockerfile", buildContext: "./image" } },
 });
@@ -11,7 +11,7 @@ const workspace = defineContainer({
 export default defineConfig({
   accountId: "184fe0b2eaa6ede8e6747e3bbb3eeeb4",
   worker: {
-    name: "exp-olo-next",
+    name: "exp-olo-lint",
     entrypoint,
     compatibilityDate: "2026-12-04",
     env: { OLO_TOKEN: bindings.secret(), VERSION: bindings.versionMetadata() },

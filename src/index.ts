@@ -1,86 +1,150 @@
 import { DurableObject } from "cloudflare:workers";
+import { Option, Schema } from "effect";
 
-import { harnesses } from "./harness.ts";
-import type { Agent, Harness, Io, Msg } from "./harness.ts";
+import { Agent, Msg, harnesses } from "./harness.ts";
+import type { AnyHarness, Event, Io } from "./harness.ts";
 
-interface Cred {
-  env?: Record<string, string>;
-  files?: Record<string, string>;
-  refresh?: "codex";
+const Strings = Schema.Record(Schema.String, Schema.String);
+const Cred = Schema.Struct({
+  env: Schema.optional(Strings),
+  files: Schema.optional(Strings),
+  refresh: Schema.optional(Schema.Literal("codex")),
+});
+type Cred = typeof Cred.Type;
+const NewSession = Schema.Struct({
+  workspace: Schema.optional(Schema.String),
+  agent: Agent,
+  account: Schema.String,
+  input: Schema.optional(Schema.String),
+});
+type NewSession = typeof NewSession.Type;
+const body = {
+  cred: Schema.decodeUnknownSync(Schema.fromJsonString(Cred)),
+  workspace: Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ from: Schema.optional(Schema.String) }))),
+  exec: Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ cmd: Schema.String }))),
+  session: Schema.decodeUnknownSync(Schema.fromJsonString(NewSession)),
+  message: Schema.decodeUnknownSync(Schema.fromJsonString(Msg)),
+};
+const Json = Schema.fromJsonString(Schema.Json);
+const parseLine = Schema.decodeUnknownOption(Json);
+const parseStored = Schema.decodeUnknownSync(Json);
+const CodexAuth = Schema.Struct({
+  tokens: Schema.Struct({
+    access_token: Schema.String,
+    refresh_token: Schema.String,
+    id_token: Schema.optional(Schema.String),
+    account_id: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+});
+const codexAuth = Schema.decodeUnknownSync(Schema.fromJsonString(CodexAuth));
+const jsonObject = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)));
+const jwt = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ exp: Schema.Number })));
+const freshTokens = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      access_token: Schema.optionalKey(Schema.String),
+      id_token: Schema.optionalKey(Schema.String),
+      refresh_token: Schema.optionalKey(Schema.String),
+    })
+  )
+);
+
+type Snapshot = Awaited<ReturnType<Container["snapshotContainer"]>>;
+interface Config {
+  id: string;
+  workspace: string;
+  agent: Agent;
+  account: string;
+  status: "active" | "ended";
 }
 
 const WORKSPACE_IDLE_MS = 5 * 60_000;
 const SESSION_IDLE_MS = 10 * 60_000;
+const DAY_MS = 24 * 3_600_000;
+const CODEX_AUTH = ".codex/auth.json";
 const enc = new TextEncoder();
-const json = (body: unknown, status = 200) => Response.json(body, { status });
-const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+const json = (data: Parameters<typeof Response.json>[0], status = 200) => Response.json(data, { status });
+const quote = (s: string) => `'${s.replaceAll("'", String.raw`'\''`)}'`;
+const write = (path: string) => `mkdir -p "$(dirname ${quote(path)})" && cat > ${quote(path)}`;
 
-async function* lines(s: ReadableStream) {
+const lines = async function* lines(s: ReadableStream) {
   let buf = "";
   for await (const chunk of s.pipeThrough(new TextDecoderStream())) {
     buf += chunk;
-    let i: number;
-    while ((i = buf.indexOf("\n")) >= 0) {
+    let i = buf.indexOf("\n");
+    while (i >= 0) {
       const l = buf.slice(0, i);
       buf = buf.slice(i + 1);
       if (l.trim()) yield l;
+      i = buf.indexOf("\n");
     }
   }
-}
+};
+
+const createWorkspace = async (ctx: ExecutionContext, from?: string) => {
+  const id = crypto.randomUUID();
+  const snapshot = from === undefined ? undefined : await ctx.exports.Workspace.getByName(from).snapshot();
+  return await ctx.exports.Workspace.getByName(id).init(id, snapshot);
+};
+
+const workspaces = async (req: Request, ctx: ExecutionContext, id: string | undefined, sub: string, path: string) => {
+  if (id === undefined) return json(await createWorkspace(ctx, body.workspace(await req.text()).from), 201);
+  const w = ctx.exports.Workspace.getByName(id);
+  if (!sub) return json(req.method === "DELETE" ? await w.destroy() : await w.info());
+  if (sub === "pause") return json(await w.pause());
+  if (sub === "exec") return json(await w.run(body.exec(await req.text()).cmd));
+  if (sub === "files" && req.method === "PUT") return json(await w.run(write(path), await req.text()));
+  if (sub !== "files") return json({ error: "not found" }, 404);
+  const r = await w.run(`cat ${quote(path)}`);
+  return r.code ? json({ error: r.out }, 404) : new Response(r.out);
+};
+
+const sessions = async (req: Request, ctx: ExecutionContext, id: string | undefined, sub: string, url: URL) => {
+  if (id === undefined) {
+    const b = body.session(await req.text());
+    const sid = crypto.randomUUID();
+    const created = b.workspace === undefined ? await createWorkspace(ctx) : undefined;
+    const workspace = b.workspace ?? created?.id ?? "";
+    return json(await ctx.exports.Session.getByName(sid).create(sid, { ...b, workspace }), 201);
+  }
+  const s = ctx.exports.Session.getByName(id);
+  const q = url.searchParams;
+  const route = `${req.method} ${sub}`;
+  if (route === "GET ") return json(await s.info());
+  if (route === "GET events") {
+    const wait = Math.min(Number(q.get("wait") ?? 0), 55) * 1000;
+    return json(await s.events(Number(q.get("after") ?? 0), q.get("types")?.split(",") ?? [], wait));
+  }
+  if (route === "POST messages") return json(await s.message(body.message(await req.text())), 202);
+  if (route === "POST interrupt") return json(await s.interrupt());
+  if (route === "POST close") return json(await s.close());
+  if (route === "DELETE ") return json(await s.end());
+  return json({ error: "not found" }, 404);
+};
+
+const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
+  if (req.headers.get("authorization") !== `Bearer ${env.OLO_TOKEN}`) return json({ error: "unauthorized" }, 401);
+  const url = new URL(req.url);
+  const [root, id, sub = "", ...rest] = url.pathname.split("/").filter(Boolean);
+  if (root === "accounts" && id !== undefined) {
+    const a = ctx.exports.Account.getByName(id);
+    return json(req.method === "PUT" ? await a.put(body.cred(await req.text())) : await a.info());
+  }
+  if (root === "workspaces") return await workspaces(req, ctx, id, sub, `/${rest.join("/")}`);
+  if (root === "sessions") return await sessions(req, ctx, id, sub, url);
+  return json({ error: "not found" }, 404);
+};
 
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext) {
-    if (req.headers.get("authorization") !== `Bearer ${env.OLO_TOKEN}`) return json({ error: "unauthorized" }, 401);
-    const url = new URL(req.url);
-    const [root, id, sub, ...rest] = url.pathname.split("/").filter(Boolean);
-    const body = () => req.json<any>().catch(() => ({}));
-    if (root === "accounts" && id) {
-      const a = ctx.exports.Account.getByName(id);
-      return json(req.method === "PUT" ? await a.put(await body()) : await a.info());
+    try {
+      return await route(req, env, ctx);
+    } catch (error) {
+      if (Schema.isSchemaError(error)) return json({ error: error.message }, 400);
+      throw error;
     }
-    if (root === "workspaces") {
-      if (!id) {
-        return req.method === "POST"
-          ? json(await workspace(ctx, await body()), 201)
-          : json({ error: "not found" }, 404);
-      }
-      const w = ctx.exports.Workspace.getByName(id);
-      const path = `/${rest.join("/")}`;
-      if (!sub) return json(req.method === "DELETE" ? await w.destroy() : await w.info());
-      if (sub === "pause") return json(await w.pause());
-      if (sub === "exec") return json(await w.run((await body()).cmd));
-      if (sub === "files" && req.method === "PUT") {
-        return json(await w.run(`mkdir -p "$(dirname ${quote(path)})" && cat > ${quote(path)}`, await req.text()));
-      }
-      if (sub === "files") {
-        const r = await w.run(`cat ${quote(path)}`);
-        return r.code ? json({ error: r.out }, 404) : new Response(r.out);
-      }
-    }
-    if (root === "sessions") {
-      if (!id && req.method === "POST") {
-        const b = await body();
-        const sid = crypto.randomUUID();
-        return json(
-          await ctx.exports.Session.getByName(sid).create(sid, {
-            ...b,
-            workspace: b.workspace ?? (await workspace(ctx, {})).id,
-          }),
-          201
-        );
-      }
-      url.pathname = `/${[sub, ...rest].filter(Boolean).join("/")}`;
-      return ctx.exports.Session.getByName(id).fetch(new Request(url, req));
-    }
-    return json({ error: "not found" }, 404);
   },
 };
-
-async function workspace(ctx: ExecutionContext, { from }: { from?: string }) {
-  const id = crypto.randomUUID();
-  const snapshot = from ? await ctx.exports.Workspace.getByName(from).snapshot() : undefined;
-  return ctx.exports.Workspace.getByName(id).init(id, snapshot);
-}
 
 export class Account extends DurableObject<Env> {
   kv = this.ctx.storage.kv;
@@ -91,82 +155,79 @@ export class Account extends DurableObject<Env> {
   }
 
   info() {
-    const a = this.kv.get("account") as Cred | undefined;
-    return a
-      ? { env: Object.keys(a.env ?? {}), files: Object.keys(a.files ?? {}), refresh: a.refresh ?? null }
-      : { error: "no account" };
+    const a = this.kv.get<Cred>("account");
+    if (!a) return { error: "no account" };
+    return { env: Object.keys(a.env ?? {}), files: Object.keys(a.files ?? {}), refresh: a.refresh ?? null };
   }
 
-  async credential(): Promise<Cred> {
-    const a = this.kv.get("account") as Cred;
-    return a.refresh === "codex" ? this.codex(a) : a;
+  async credential() {
+    const a = this.kv.get<Cred>("account");
+    if (!a) throw new Error("no account");
+    return a.refresh === "codex" ? await this.codex(a) : a;
   }
 
-  async codex(a: Cred): Promise<Cred> {
-    const path = ".codex/auth.json";
-    const auth = JSON.parse(a.files![path]);
-    const exp =
-      JSON.parse(atob(auth.tokens.access_token.split(".")[1].replaceAll("-", "+").replaceAll("_", "/"))).exp * 1000;
-    if (exp - Date.now() < 24 * 3_600_000) {
+  async codex(a: Cred) {
+    const text = a.files?.[CODEX_AUTH] ?? "";
+    const raw = jsonObject(text);
+    let { tokens } = codexAuth(text);
+    const payload = tokens.access_token.split(".")[1] ?? "";
+    const exp = jwt(atob(payload.replaceAll("-", "+").replaceAll("_", "/"))).exp * 1000;
+    if (exp - Date.now() < DAY_MS) {
       const r = await fetch("https://auth.openai.com/oauth/token", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           grant_type: "refresh_token",
           client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
-          refresh_token: auth.tokens.refresh_token,
+          refresh_token: tokens.refresh_token,
         }),
       });
       if (!r.ok) throw new Error(`codex refresh: ${r.status}`);
-      const t = await r.json<Record<string, string>>();
-      auth.tokens = { ...auth.tokens, ...Object.fromEntries(Object.entries(t).filter(([, v]) => v)) };
-      auth.last_refresh = new Date().toISOString();
-      this.kv.put("account", { ...a, files: { ...a.files, [path]: JSON.stringify(auth) } });
+      tokens = { ...tokens, ...freshTokens(await r.text()) };
+      const auth = JSON.stringify({ ...raw, tokens, last_refresh: new Date().toISOString() });
+      this.kv.put("account", { ...a, files: { ...a.files, [CODEX_AUTH]: auth } });
     }
-    return {
-      ...a,
-      files: { ...a.files, [path]: JSON.stringify({ ...auth, tokens: { ...auth.tokens, refresh_token: "" } }) },
-    };
+    const auth = JSON.stringify({ ...raw, tokens: { ...tokens, refresh_token: "" } });
+    return { ...a, files: { ...a.files, [CODEX_AUTH]: auth } };
   }
 }
 
 export class Workspace extends DurableObject<Env> {
   kv = this.ctx.storage.kv;
+  snapping: Promise<Snapshot> | undefined;
 
-  init(id: string, snapshot?: { id: string }) {
+  get box() {
+    const c = this.ctx.container;
+    if (!c) throw new Error("workspace has no container");
+    return c;
+  }
+
+  init(id: string, snapshot?: Snapshot) {
     this.kv.put("id", id);
     if (snapshot) this.kv.put("snapshot", snapshot);
     return { id, from: snapshot?.id ?? null };
   }
 
   info() {
-    const running = !!this.ctx.container?.running;
-    return {
-      id: this.kv.get("id"),
-      running,
-      paused: !running && !!this.kv.get("snapshot"),
-      version: this.env.VERSION.id,
-    };
+    const { running } = this.box;
+    const paused = !running && this.kv.get("snapshot") !== undefined;
+    return { id: this.kv.get<string>("id") ?? null, running, paused, version: this.env.VERSION.id };
   }
 
   async up() {
-    const c = this.ctx.container!;
+    const c = this.box;
     this.kv.put("active", Date.now());
     if (c.running) return;
-    const snapshot = this.kv.get("snapshot") as { id: string } | undefined;
-    c.start({
-      ...(snapshot ? { containerSnapshot: snapshot } : { image: c.images.base }),
-      instance: "standard-2",
-      enableInternet: true,
-      labels: { exp: "olo" },
-    });
+    const snapshot = this.kv.get<Snapshot>("snapshot");
+    const from = snapshot ? { containerSnapshot: snapshot } : { image: c.images.base };
+    c.start({ ...from, instance: "standard-2", enableInternet: true, labels: { exp: "olo" } });
     await c.setInactivityTimeout(WORKSPACE_IDLE_MS * 2);
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
     for (let i = 0; ; i++) {
       try {
-        return void (await (
-          await c.exec(["true"])
-        ).exitCode);
+        const p = await c.exec(["true"]);
+        await p.exitCode;
+        return;
       } catch (error) {
         if (i > 600) throw error;
         await scheduler.wait(50);
@@ -174,63 +235,66 @@ export class Workspace extends DurableObject<Env> {
     }
   }
 
-  async exec(cmd: string[], opts: { env?: Record<string, string>; cwd?: string }) {
+  async exec(cmd: string[], opts: { env: Record<string, string>; cwd: string }) {
     await this.up();
-    const p = await this.ctx.container!.exec(cmd, { ...opts, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
-    return { stdin: p.stdin!, stdout: p.stdout! };
+    const p = await this.box.exec(cmd, { ...opts, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    if (!p.stdin || !p.stdout) throw new Error("exec returned no pipes");
+    return { stdin: p.stdin, stdout: p.stdout };
   }
 
   async run(cmd: string, stdin?: string) {
     await this.up();
-    return this.sh(cmd, stdin);
+    return await this.sh(cmd, stdin);
   }
 
   async sh(cmd: string, stdin?: string) {
-    const p = await this.ctx.container!.exec(["sh", "-c", cmd], {
-      stderr: "combined",
-      ...(stdin === undefined ? {} : { stdin: new Blob([stdin]).stream() }),
-    });
+    const input = stdin === undefined ? undefined : new Blob([stdin]).stream();
+    const p = await this.box.exec(["sh", "-c", cmd], { stderr: "combined", stdin: input });
     const o = await p.output();
     return { code: o.exitCode, out: new TextDecoder().decode(o.stdout) };
   }
 
   async files(base: string, files: Record<string, string>) {
-    for (const [path, content] of Object.entries(files)) {
-      await this.run(`mkdir -p "$(dirname ${quote(`${base}/${path}`)})" && cat > ${quote(`${base}/${path}`)}`, content);
+    for (const [path, content] of Object.entries(files)) await this.run(write(`${base}/${path}`), content);
+  }
+
+  async snapshot() {
+    this.snapping ??= this.takeSnapshot();
+    try {
+      return await this.snapping;
+    } finally {
+      this.snapping = undefined;
     }
   }
 
-  snapping?: Promise<{ id: string }>;
-
-  snapshot() {
-    return (this.snapping ??= (async () => {
-      await this.up();
-      return this.ctx.container!.snapshotContainer({ name: `ws-${this.kv.get("id")}-${Date.now()}` });
-    })().finally(() => (this.snapping = undefined)));
+  async takeSnapshot() {
+    await this.up();
+    return await this.box.snapshotContainer({ name: `ws-${this.kv.get<string>("id")}-${Date.now()}` });
   }
 
   async pause() {
-    if (!this.ctx.container?.running) return this.info();
+    if (!this.box.running) return { ...this.info(), pause_ms: 0 };
     const t = Date.now();
-    this.kv.put("snapshot", await this.ctx.container.snapshotContainer({ name: `pause-${this.kv.get("id")}-${t}` }));
-    await this.ctx.container.destroy();
+    this.kv.put("snapshot", await this.box.snapshotContainer({ name: `pause-${this.kv.get<string>("id")}-${t}` }));
+    await this.box.destroy();
     return { ...this.info(), pause_ms: Date.now() - t };
   }
 
   async destroy() {
     await this.ctx.storage.deleteAlarm();
-    if (this.ctx.container?.running) await this.ctx.container.destroy();
+    if (this.box.running) await this.box.destroy();
     return { ok: true };
   }
 
   async alarm() {
-    const c = this.ctx.container;
-    if (!c?.running) return;
-    const idle = Date.now() - ((this.kv.get("active") as number) ?? 0) > WORKSPACE_IDLE_MS;
-    if (idle && Number((await this.sh("grep -l '^PPid:\\s*0$' /proc/[0-9]*/status 2>/dev/null | wc -l")).out) <= 2) {
-      return void (await this.pause());
+    if (!this.box.running) return;
+    const idle = Date.now() - (this.kv.get<number>("active") ?? 0) > WORKSPACE_IDLE_MS;
+    const procs = idle ? await this.sh("grep -l '^PPid:\\s*0$' /proc/[0-9]*/status 2>/dev/null | wc -l") : undefined;
+    if (procs && Number(procs.out) <= 2) {
+      await this.pause();
+      return;
     }
-    await c.setInactivityTimeout(WORKSPACE_IDLE_MS * 2);
+    await this.box.setInactivityTimeout(WORKSPACE_IDLE_MS * 2);
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
   }
 }
@@ -239,9 +303,9 @@ export class Session extends DurableObject<Env> {
   sql = this.ctx.storage.sql;
   kv = this.ctx.storage.kv;
   waiters = new Set<() => void>();
-  h?: Harness;
-  pipe?: WritableStreamDefaultWriter;
-  connecting?: Promise<void>;
+  h: AnyHarness | undefined;
+  pipe: WritableStreamDefaultWriter | undefined;
+  connecting: Promise<void> | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -250,75 +314,105 @@ export class Session extends DurableObject<Env> {
     );
   }
 
-  get<T = string>(k: string) {
-    return this.kv.get(k) as T | undefined;
+  get config() {
+    const c = this.kv.get<Config>("config");
+    if (!c) throw new Error("no session");
+    return c;
   }
 
-  append(type: string, data: unknown = {}) {
+  get gen() {
+    return this.kv.get<number>("gen") ?? 0;
+  }
+
+  append(e: Event) {
+    const { type, ...data } = e;
     this.sql.exec("insert into events (t, type, data) values (?, ?, ?)", Date.now(), type, JSON.stringify(data));
     if (type === "session.idle") this.kv.put("idleAt", Date.now());
     for (const w of this.waiters) w();
   }
 
   harness() {
+    if (this.h) return this.h;
     const io: Io = {
-      write: (m) => this.write(`${JSON.stringify(m)}\n`),
-      emit: (t, d) => this.append(t, d),
-      get: (k) => this.kv.get(`h:${k}`) as any,
-      set: (k, v) => (v === undefined ? this.kv.delete(`h:${k}`) : this.kv.put(`h:${k}`, v)),
+      write: async (m) => {
+        await this.write(`${JSON.stringify(m)}\n`);
+      },
+      emit: (e) => this.append(e),
+      getId: () => this.kv.get<string>("hid"),
+      setId: (id) => this.kv.put("hid", id),
     };
-    const agent = this.get<Agent>("agent")!;
-    return (this.h ??= new harnesses[agent.harness](agent, io));
+    const { agent } = this.config;
+    this.h = new harnesses[agent.harness](agent, io);
+    return this.h;
   }
 
-  async create(id: string, b: { workspace: string; agent: Agent; account: string; input?: string }) {
-    for (const [k, v] of Object.entries({
-      id,
-      workspace: b.workspace,
-      agent: b.agent,
-      account: b.account,
-      status: "active",
-    })) {
-      this.kv.put(k, v);
-    }
-    this.append("session.created", { id, workspace: b.workspace, agent: b.agent });
+  async create(id: string, b: NewSession & { workspace: string }) {
+    this.kv.put("config", { id, workspace: b.workspace, agent: b.agent, account: b.account, status: "active" });
+    this.append({ type: "session.created", id, workspace: b.workspace, agent: b.agent });
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
-    this.ctx.waitUntil(
-      b.input
-        ? this.send({ text: b.input })
-        : this.connect().catch((error) => this.append("session.error", { message: String(error) }))
-    );
+    this.ctx.waitUntil(b.input === undefined ? this.warm() : this.send({ text: b.input }));
     return { id, workspace: b.workspace };
   }
 
-  connect() {
-    if (this.pipe && !this.connecting) return Promise.resolve();
-    return (this.connecting ??= (async () => {
-      const id = this.get("id")!;
-      const home = `/olo/sessions/${id}`;
-      const cred = await this.ctx.exports.Account.getByName(this.get("account")!).credential();
-      const ws = this.ctx.exports.Workspace.getByName(this.get("workspace")!);
-      const t = Date.now();
-      await ws.up();
-      this.append("workspace.ready", { ms: Date.now() - t });
-      await ws.files(home, cred.files ?? {});
-      const h = this.harness();
-      h.pending.clear();
-      const { cmd, env } = h.cmd(home);
-      const gen = (this.get<number>("gen") ?? 0) + 1;
-      this.kv.put("gen", gen);
-      const p = await ws.exec(cmd, { env: { ...cred.env, ...env, HOME: home }, cwd: "/workspace" });
-      this.pipe = p.stdin.getWriter();
-      this.ctx.waitUntil(
-        (async () => {
-          try {
-            for await (const l of lines(p.stdout)) this.line(gen, l);
-          } catch {}
-          this.exit(gen);
-        })()
-      );
-      await h.start();
-    })().finally(() => (this.connecting = undefined)));
+  info() {
+    const { id, workspace, agent, account, status } = this.config;
+    const running = this.h?.running ?? false;
+    return {
+      id,
+      workspace,
+      agent,
+      account,
+      status,
+      running,
+      connected: this.pipe !== undefined,
+      version: this.env.VERSION.id,
+    };
+  }
+
+  async warm() {
+    try {
+      await this.connect();
+    } catch (error) {
+      this.append({ type: "session.error", message: String(error) });
+    }
+  }
+
+  async connect() {
+    if (this.pipe && !this.connecting) return;
+    this.connecting ??= this.spawn();
+    try {
+      await this.connecting;
+    } finally {
+      this.connecting = undefined;
+    }
+  }
+
+  async spawn() {
+    const { id, account, workspace } = this.config;
+    const home = `/olo/sessions/${id}`;
+    const cred = await this.ctx.exports.Account.getByName(account).credential();
+    const ws = this.ctx.exports.Workspace.getByName(workspace);
+    const t = Date.now();
+    await ws.up();
+    this.append({ type: "workspace.ready", ms: Date.now() - t });
+    await ws.files(home, cred.files ?? {});
+    const h = this.harness();
+    h.pending.clear();
+    const { cmd, env } = h.cmd(home);
+    const gen = this.gen + 1;
+    this.kv.put("gen", gen);
+    const p = await ws.exec(cmd, { env: { ...cred.env, ...env, HOME: home }, cwd: "/workspace" });
+    this.pipe = p.stdin.getWriter();
+    this.ctx.waitUntil(this.pump(gen, p.stdout));
+    await h.start();
+  }
+
+  async pump(gen: number, out: ReadableStream) {
+    try {
+      for await (const l of lines(out)) await this.line(gen, l);
+    } finally {
+      this.exit(gen);
+    }
   }
 
   async write(data: string) {
@@ -326,55 +420,68 @@ export class Session extends DurableObject<Env> {
     await this.pipe.write(enc.encode(data));
   }
 
-  line(gen: number, l: string) {
-    if (gen !== this.get<number>("gen")) return;
+  async line(gen: number, l: string) {
+    if (gen !== this.gen) return;
+    const raw = parseLine(l);
+    if (Option.isNone(raw)) {
+      this.append({ type: "agent.stdout", line: l.slice(0, 2000) });
+      return;
+    }
     try {
-      this.harness().line(JSON.parse(l));
-    } catch {
-      this.append("agent.stdout", { line: l.slice(0, 2000) });
+      await this.harness().line(raw.value);
+    } catch (error) {
+      this.append({ type: "session.error", message: String(error) });
     }
   }
 
   exit(gen: number) {
-    if (gen !== this.get<number>("gen")) return;
+    if (gen !== this.gen) return;
     this.pipe = undefined;
-    this.append("agent.exited");
+    this.append({ type: "agent.exited" });
     this.harness().complete({ error: "harness exited" });
   }
 
+  message(m: Msg) {
+    this.ctx.waitUntil(this.send(m));
+    return { ok: true };
+  }
+
   async send(m: Msg) {
-    if (this.get("status") === "ended") return;
-    if (
-      m.id &&
+    if (this.config.status === "ended") return;
+    const dup =
+      m.id !== undefined &&
       this.sql.exec("select 1 from events where type = 'message' and json_extract(data, '$.id') = ?", m.id).toArray()
-        .length
-    ) {
-      return;
-    }
-    this.append("message", m);
+        .length > 0;
+    if (dup) return;
+    this.append({ type: "message", ...m });
     for (let i = 0; i < 2; i++) {
       try {
         await this.connect();
-        return await this.harness().send(m);
+        await this.harness().send(m);
+        return;
       } catch (error) {
         await this.close();
-        if (i) this.append("session.error", { message: String(error) });
+        if (i) this.append({ type: "session.error", message: String(error) });
       }
     }
   }
 
-  async close() {
-    this.kv.put("gen", (this.get<number>("gen") ?? 0) + 1);
-    await this.pipe?.close().catch(() => {});
-    this.pipe = undefined;
+  async interrupt() {
+    await this.harness().stop();
+    return { ok: true };
   }
 
-  async events(url: URL) {
-    const after = Number(url.searchParams.get("after") ?? 0);
-    const types = url.searchParams.get("types")?.split(",");
-    const wait = Math.min(Number(url.searchParams.get("wait") ?? 0), 55) * 1000;
+  async close() {
+    this.kv.put("gen", this.gen + 1);
+    const { pipe } = this;
+    this.pipe = undefined;
+    await pipe?.close().catch(String);
+    return { ok: true };
+  }
+
+  async events(after: number, types: string[], wait: number) {
     const match = (type: string) =>
-      !types || types.some((p) => (p.endsWith("*") ? type.startsWith(p.slice(0, -1)) : type === p));
+      types.length === 0 || types.some((p) => (p.endsWith("*") ? type.startsWith(p.slice(0, -1)) : type === p));
     const read = () =>
       this.sql
         .exec<{ seq: number; t: number; type: string; data: string }>(
@@ -383,12 +490,15 @@ export class Session extends DurableObject<Env> {
         )
         .toArray()
         .filter((e) => match(e.type))
-        .map((e) => ({ ...e, data: JSON.parse(e.data) }));
+        .map((e) => ({ ...e, data: parseStored(e.data) }));
     let events = read();
     const deadline = Date.now() + wait;
-    while (!events.length && Date.now() < deadline) {
-      await new Promise<void>((r) => {
-        const done = () => (this.waiters.delete(done), r());
+    while (events.length === 0 && Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          this.waiters.delete(done);
+          resolve();
+        };
         this.waiters.add(done);
         setTimeout(done, deadline - Date.now());
       });
@@ -398,42 +508,19 @@ export class Session extends DurableObject<Env> {
     return { events, next: events.at(-1)?.seq ?? Math.max(after, last) };
   }
 
-  async fetch(req: Request) {
-    const url = new URL(req.url);
-    const route = `${req.method} ${url.pathname}`;
-    if (route === "GET /") {
-      return json({
-        ...Object.fromEntries(["id", "workspace", "agent", "account", "status"].map((k) => [k, this.get(k)])),
-        running: !!this.get("h:running"),
-        connected: !!this.pipe,
-        version: this.env.VERSION.id,
-      });
-    }
-    if (route === "GET /events") return json(await this.events(url));
-    if (route === "POST /messages") return (this.ctx.waitUntil(this.send(await req.json())), json({ ok: true }, 202));
-    if (route === "POST /interrupt") return (await this.harness().stop(), json({ ok: true }));
-    if (route === "POST /close") return (await this.close(), json({ ok: true }));
-    if (route === "DELETE /") return (await this.end(), json({ ok: true }));
-    return json({ error: "not found" }, 404);
-  }
-
   async end() {
-    if (this.get("status") === "ended") return;
+    if (this.config.status === "ended") return { ok: true };
     await this.close();
-    this.kv.put("status", "ended");
+    this.kv.put("config", { ...this.config, status: "ended" });
     await this.ctx.storage.deleteAlarm();
-    this.append("session.ended");
+    this.append({ type: "session.ended" });
+    return { ok: true };
   }
 
   async alarm() {
-    if (this.get("status") === "ended") return;
-    if (
-      this.pipe &&
-      !this.get("h:running") &&
-      Date.now() - (this.get<number>("idleAt") ?? Date.now()) > SESSION_IDLE_MS
-    ) {
-      await this.close();
-    }
+    if (this.config.status === "ended") return;
+    const idle = Date.now() - (this.kv.get<number>("idleAt") ?? Date.now()) > SESSION_IDLE_MS;
+    if (this.pipe && !this.h?.running && idle) await this.close();
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
   }
 }

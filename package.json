@@ -1,7 +1,15 @@
 {
-  "name": "olo-next",
+  "name": "olo-lint",
   "private": true,
   "type": "module",
+  "scripts": {
+    "format": "oxfmt && oxlint --fix",
+    "lint": "oxfmt --check && oxlint --deny-warnings",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "effect": "4.2.0"
+  },
   "devDependencies": {
     "@interfere/landmines": "0.4.0",
     "cf": "1.0.0-rc.7",
