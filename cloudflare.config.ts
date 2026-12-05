@@ -5,7 +5,7 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 const workspace = defineContainer({
   name: "exp-olo-lint-workspace",
   schedulingPolicy: "durable-object",
-  images: { base: { dockerfile: "./image/Dockerfile", buildContext: "./image" } },
+  images: { base: { dockerfile: "./agent/Dockerfile", buildContext: "./agent" } },
 });
 
 export default defineConfig({

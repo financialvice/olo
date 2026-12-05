@@ -3,9 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build": "bun build agent/install.ts agent/agent.ts --target=bun --outdir=agent/dist",
+    "deploy": "bun run build && cf deploy",
     "format": "oxfmt && oxlint --fix",
     "lint": "oxfmt --check && oxlint --deny-warnings",
-    "typecheck": "tsc -p . && tsc -p workspace"
+    "typecheck": "tsc -p . && tsc -p agent"
   },
   "dependencies": {
     "effect": "4.2.0"
