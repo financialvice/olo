@@ -36,6 +36,7 @@ export class Workspace extends DurableObject<Env> {
   snapping: Promise<Snapshot> | undefined;
   replies = new Map<string, (r: Reply) => void>();
   bridges = new Map<string, WebSocket>();
+  watchdog: ReturnType<typeof setInterval> | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -236,6 +237,7 @@ export class Workspace extends DurableObject<Env> {
     server.accept();
     this.bridges.set(id, server);
     this.need(m);
+    this.watch();
     server.addEventListener("message", (e) => {
       this.send({ t: "msg", id, data: String(e.data) });
     });
@@ -259,7 +261,17 @@ export class Workspace extends DurableObject<Env> {
     const { promise, resolve } = Promise.withResolvers<Reply>();
     this.replies.set(m.id, resolve);
     this.need(m);
+    this.watch();
     return await promise;
+  }
+
+  watch() {
+    this.watchdog ??= setInterval(() => {
+      if (this.socket === undefined) this.drop();
+      if (this.replies.size + this.bridges.size > 0) return;
+      clearInterval(this.watchdog);
+      this.watchdog = undefined;
+    }, 1000);
   }
 
   webSocketMessage(_ws: WebSocket, raw: string | ArrayBuffer) {

@@ -191,7 +191,7 @@ export class Session extends DurableObject<Env> {
 
   async warm() {
     try {
-      await this.connect();
+      await retry(async () => await this.connect(), 3, 1000);
     } catch (error) {
       await this.fail(String(error));
     }
