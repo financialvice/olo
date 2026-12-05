@@ -1,12 +1,26 @@
-export type Msg = { text: string; priority?: "now" | "next" | "later"; id?: string };
-export type Agent = { harness: "claude" | "codex" | "agy"; model?: string; effort?: string; system?: string };
-export type Io = {
+export interface Msg {
+  text: string;
+  priority?: "now" | "next" | "later";
+  id?: string;
+}
+export interface Agent {
+  harness: "claude" | "codex" | "agy";
+  model?: string;
+  effort?: string;
+  system?: string;
+}
+export interface Io {
   write(m: unknown): Promise<void>;
   emit(type: string, data?: unknown): void;
   get<T = any>(k: string): T | undefined;
   set(k: string, v: unknown): void;
-};
-type Tokens = { input: number; output: number; cache_read: number; cache_write: number };
+}
+interface Tokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+}
 
 export abstract class Harness {
   pending = new Map<number, (m: any) => void>();
@@ -14,7 +28,7 @@ export abstract class Harness {
 
   constructor(
     public agent: Agent,
-    public io: Io,
+    public io: Io
   ) {}
 
   abstract cmd(home: string): { cmd: string[]; env?: Record<string, string> };
@@ -43,7 +57,9 @@ export abstract class Harness {
 
   begin() {
     if (this.io.get("running")) return;
-    for (const [k, v] of Object.entries({ running: true, start: Date.now(), first: undefined, text: "" })) this.io.set(k, v);
+    for (const [k, v] of Object.entries({ running: true, start: Date.now(), first: undefined, text: "" })) {
+      this.io.set(k, v);
+    }
     this.io.emit("turn.started");
   }
 
@@ -56,7 +72,13 @@ export abstract class Harness {
     await this.interrupt();
   }
 
-  complete(o: { result?: string | null; error?: string | null; duration_ms?: number; cost_usd?: number | null; tokens?: Tokens }) {
+  complete(o: {
+    result?: string | null;
+    error?: string | null;
+    duration_ms?: number;
+    cost_usd?: number | null;
+    tokens?: Tokens;
+  }) {
     if (!this.io.get("running")) return;
     if (this.io.get("stopped")) o = { ...o, error: "interrupted" };
     const start = this.io.get<number>("start")!;
@@ -81,7 +103,21 @@ class Claude extends Harness {
     const resume = this.io.get<string>("hid");
     const opt = (flag: string, v?: string) => (v ? [flag, v] : []);
     return {
-      cmd: ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", ...opt("--model", a.model), ...opt("--effort", a.effort), ...opt("--append-system-prompt", a.system), ...opt("--resume", resume)],
+      cmd: [
+        "claude",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-mode",
+        "bypassPermissions",
+        ...opt("--model", a.model),
+        ...opt("--effort", a.effort),
+        ...opt("--append-system-prompt", a.system),
+        ...opt("--resume", resume),
+      ],
       env: { IS_SANDBOX: "1" },
     };
   }
@@ -92,21 +128,36 @@ class Claude extends Harness {
       this.pending.set(0, () => resolve());
       this.io.write({ type: "control_request", request_id: "0", request: { subtype: "initialize" } });
     });
-    this.io.emit("agent.ready", { runtime: "claude-code", provider: "anthropic", model: this.agent.model ?? null, startup_ms: Date.now() - t, resumed: !!this.io.get("hid") });
+    this.io.emit("agent.ready", {
+      runtime: "claude-code",
+      provider: "anthropic",
+      model: this.agent.model ?? null,
+      startup_ms: Date.now() - t,
+      resumed: !!this.io.get("hid"),
+    });
   }
 
   async send(m: Msg) {
     this.begin();
-    await this.io.write({ type: "user", message: { role: "user", content: m.text }, parent_tool_use_id: null, ...(m.priority ? { priority: m.priority } : {}) });
+    await this.io.write({
+      type: "user",
+      message: { role: "user", content: m.text },
+      parent_tool_use_id: null,
+      ...(m.priority ? { priority: m.priority } : {}),
+    });
   }
 
   async interrupt() {
-    await this.io.write({ type: "control_request", request_id: String(this.next++), request: { subtype: "interrupt" } });
+    await this.io.write({
+      type: "control_request",
+      request_id: String(this.next++),
+      request: { subtype: "interrupt" },
+    });
   }
 
   line(m: any) {
     if (m.type === "control_response") return this.pending.get(Number(m.response?.request_id))?.(m);
-    if (m.type === "system" && m.subtype === "init") return this.io.set("hid", m.session_id), this.begin();
+    if (m.type === "system" && m.subtype === "init") return (this.io.set("hid", m.session_id), this.begin());
     if (m.type === "assistant") this.first();
     if (m.type === "result") {
       const u = m.usage ?? {};
@@ -115,7 +166,12 @@ class Claude extends Harness {
         error: m.is_error ? (m.result ?? m.subtype) : null,
         duration_ms: m.duration_ms,
         cost_usd: m.total_cost_usd,
-        tokens: { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cache_read: u.cache_read_input_tokens ?? 0, cache_write: u.cache_creation_input_tokens ?? 0 },
+        tokens: {
+          input: u.input_tokens ?? 0,
+          output: u.output_tokens ?? 0,
+          cache_read: u.cache_read_input_tokens ?? 0,
+          cache_write: u.cache_creation_input_tokens ?? 0,
+        },
       });
     }
     if (m.type === "stream_event" || m.type === "rate_limit_event") return;
@@ -125,7 +181,15 @@ class Claude extends Harness {
 
 class Codex extends Harness {
   cmd(home: string) {
-    const c = ['approval_policy="never"', 'sandbox_mode="danger-full-access"', 'cli_auth_credentials_store="file"', "check_for_update_on_startup=false", 'history.persistence="none"', "analytics.enabled=false", "feedback.enabled=false"];
+    const c = [
+      'approval_policy="never"',
+      'sandbox_mode="danger-full-access"',
+      'cli_auth_credentials_store="file"',
+      "check_for_update_on_startup=false",
+      'history.persistence="none"',
+      "analytics.enabled=false",
+      "feedback.enabled=false",
+    ];
     return { cmd: ["codex", ...c.flatMap((v) => ["-c", v]), "app-server"], env: { CODEX_HOME: `${home}/.codex` } };
   }
 
@@ -135,17 +199,32 @@ class Codex extends Harness {
 
   async start() {
     const t = Date.now();
-    const r = await this.call("initialize", { clientInfo: { name: "olo", version: "0" }, capabilities: { experimentalApi: true } });
+    const r = await this.call("initialize", {
+      clientInfo: { name: "olo", version: "0" },
+      capabilities: { experimentalApi: true },
+    });
     if (r.error) throw new Error(`initialize: ${JSON.stringify(r.error)}`);
     await this.io.write({ method: "initialized" });
     const threadId = this.io.get<string>("hid");
     const a = this.agent;
     const t2 = threadId
       ? await this.call("thread/resume", { threadId })
-      : await this.call("thread/start", { model: a.model, cwd: "/workspace", approvalPolicy: "never", sandbox: "danger-full-access", developerInstructions: a.system });
+      : await this.call("thread/start", {
+          model: a.model,
+          cwd: "/workspace",
+          approvalPolicy: "never",
+          sandbox: "danger-full-access",
+          developerInstructions: a.system,
+        });
     if (t2.error) throw new Error(`thread: ${JSON.stringify(t2.error)}`);
     this.io.set("hid", t2.result.thread.id);
-    this.io.emit("agent.ready", { runtime: "codex", provider: "openai", model: t2.result.model ?? a.model ?? null, startup_ms: Date.now() - t, resumed: !!threadId });
+    this.io.emit("agent.ready", {
+      runtime: "codex",
+      provider: "openai",
+      model: t2.result.model ?? a.model ?? null,
+      startup_ms: Date.now() - t,
+      resumed: !!threadId,
+    });
   }
 
   async send(m: Msg) {
@@ -185,7 +264,12 @@ class Codex extends Harness {
       return this.complete({
         error: p.turn.status === "completed" ? null : (p.turn.error?.message ?? p.turn.status),
         duration_ms: p.turn.durationMs,
-        tokens: { input: d("inputTokens"), output: d("outputTokens"), cache_read: d("cachedInputTokens"), cache_write: 0 },
+        tokens: {
+          input: d("inputTokens"),
+          output: d("outputTokens"),
+          cache_read: d("cachedInputTokens"),
+          cache_write: 0,
+        },
       });
     }
     this.io.emit("agent.output", m);
@@ -200,25 +284,39 @@ class Agy extends Harness {
   async call(method: string, params: unknown, kind?: string): Promise<any> {
     for (let i = 0; ; i++) {
       const r = await this.rpc(method, params, kind);
-      if (r.error?.code !== -32000 || i > 40) return r;
+      if (r.error?.code !== -32_000 || i > 40) return r;
       await scheduler.wait(100);
     }
   }
 
   async start() {
     const t = Date.now();
-    await this.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "olo", version: "0" } });
+    await this.call("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "olo", version: "0" },
+    });
     const a = this.agent;
     let sessionId = this.io.get<string>("hid");
     const resumed = !!sessionId;
     const r = sessionId
       ? await this.call("session/resume", { sessionId, cwd: "/workspace", mcpServers: [] })
-      : await this.call("session/new", { cwd: "/workspace", mcpServers: [], ...(a.system ? { _meta: { antigravity: { systemPrompt: { append: a.system } } } } : {}) });
+      : await this.call("session/new", {
+          cwd: "/workspace",
+          mcpServers: [],
+          ...(a.system ? { _meta: { antigravity: { systemPrompt: { append: a.system } } } } : {}),
+        });
     if (r.error) throw new Error(`session: ${JSON.stringify(r.error)}`);
     sessionId ??= r.result.sessionId as string;
     this.io.set("hid", sessionId);
     if (a.model) await this.call("session/set_model", { sessionId, modelId: a.model });
-    this.io.emit("agent.ready", { runtime: "agy", provider: "google", model: a.model ?? r.result.models?.currentModelId ?? null, startup_ms: Date.now() - t, resumed });
+    this.io.emit("agent.ready", {
+      runtime: "agy",
+      provider: "google",
+      model: a.model ?? r.result.models?.currentModelId ?? null,
+      startup_ms: Date.now() - t,
+      resumed,
+    });
   }
 
   async send(m: Msg) {
@@ -247,7 +345,12 @@ class Agy extends Harness {
     const stop = m.result?.stopReason;
     this.complete({
       error: m.error ? (m.error.message ?? JSON.stringify(m.error)) : stop === "end_turn" ? null : stop,
-      tokens: { input: sum.inputTokens ?? 0, output: (sum.outputTokens ?? 0) + (sum.thoughtTokens ?? 0), cache_read: sum.cachedReadTokens ?? 0, cache_write: sum.cachedWriteTokens ?? 0 },
+      tokens: {
+        input: sum.inputTokens ?? 0,
+        output: (sum.outputTokens ?? 0) + (sum.thoughtTokens ?? 0),
+        cache_read: sum.cachedReadTokens ?? 0,
+        cache_write: sum.cachedWriteTokens ?? 0,
+      },
     });
     const [next, ...queue] = this.io.get<Msg[]>("queue") ?? [];
     this.io.set("queue", queue);
@@ -256,11 +359,19 @@ class Agy extends Harness {
 
   line(m: any) {
     if (m.id !== undefined && !m.method) return this.response(m) === "prompt" ? this.done(m) : undefined;
-    if (m.id !== undefined) return void this.io.write({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "selected", optionId: m.params?.options?.[0]?.optionId } } });
+    if (m.id !== undefined) {
+      return void this.io.write({
+        jsonrpc: "2.0",
+        id: m.id,
+        result: { outcome: { outcome: "selected", optionId: m.params?.options?.[0]?.optionId } },
+      });
+    }
     const u = m.params?.update;
     const kind = u?.sessionUpdate;
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "tool_call") this.first();
-    if (kind === "agent_message_chunk") return this.io.set("text", (this.io.get("text") ?? "") + (u.content?.text ?? ""));
+    if (kind === "agent_message_chunk") {
+      return this.io.set("text", (this.io.get("text") ?? "") + (u.content?.text ?? ""));
+    }
     if (kind === "agent_thought_chunk" || kind === "usage_update" || kind === "available_commands_update") return;
     this.io.emit("agent.output", m);
   }

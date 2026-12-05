@@ -1,7 +1,12 @@
 import { bindings, defineConfig, defineContainer, exports } from "cf/config";
+
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
-const workspace = defineContainer({ name: "exp-olo-next-workspace", schedulingPolicy: "durable-object", images: { base: { dockerfile: "./image/Dockerfile", buildContext: "./image" } } });
+const workspace = defineContainer({
+  name: "exp-olo-next-workspace",
+  schedulingPolicy: "durable-object",
+  images: { base: { dockerfile: "./image/Dockerfile", buildContext: "./image" } },
+});
 
 export default defineConfig({
   accountId: "184fe0b2eaa6ede8e6747e3bbb3eeeb4",
