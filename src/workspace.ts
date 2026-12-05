@@ -17,10 +17,6 @@ interface Dirs {
   cwd: string;
   home: string;
 }
-interface Proc {
-  out: WritableStreamDefaultWriter<Uint8Array>;
-  seq: number;
-}
 interface Reply {
   code: number;
   out: string;
@@ -33,13 +29,11 @@ export const LOST = `workspace offline for more than ${OFFLINE_MS / 1000}s`;
 const OFFLINE = "workspace is offline";
 const AGENT_HOST = "olo.internal";
 const BUSY = `awk '/^State:/{s=$2} /^PPid:/{if(($2==0||$2==1)&&s!="Z")n++} END{print n}' /proc/[0-9]*/status`;
-const enc = new TextEncoder();
 const parse = Schema.decodeUnknownSync(Schema.fromJsonString(FromAgent));
 
 export class Workspace extends DurableObject<Env> {
   kv = this.ctx.storage.kv;
   snapping: Promise<Snapshot> | undefined;
-  procs = new Map<string, Proc>();
   replies = new Map<string, (r: Reply) => void>();
   bridges = new Map<string, WebSocket>();
 
@@ -129,21 +123,7 @@ export class Workspace extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
   }
 
-  async spawn(cmd: string[], opts: Spawn) {
-    await this.up();
-    const id = crypto.randomUUID();
-    const out = new TransformStream<Uint8Array, Uint8Array>();
-    const dec = new TextDecoder();
-    this.procs.set(id, { out: out.writable.getWriter(), seq: 0 });
-    this.need({ t: "spawn", id, cmd, ...opts });
-    const stdin = new WritableStream<Uint8Array>({
-      write: (chunk) => this.need({ t: "in", id, data: dec.decode(chunk, { stream: true }) }),
-      close: () => this.need({ t: "eof", id }),
-    });
-    return { stdin, stdout: out.readable };
-  }
-
-  async serve(key: string, port: number, cmd: string[], opts: Spawn) {
+  async serve(key: string, cmd: string[], opts: Spawn, port?: number) {
     await this.up();
     const r = await this.request({ t: "serve", id: crypto.randomUUID(), key, port, cmd, ...opts });
     if (r.code !== 0) throw new Error(`serve: ${r.out}`);
@@ -202,7 +182,6 @@ export class Workspace extends DurableObject<Env> {
     this.kv.delete("offline");
     this.socket?.close(4001, "stopped");
     this.drop();
-    for (const id of this.procs.keys()) this.end(id);
   }
 
   async alarm() {
@@ -232,9 +211,15 @@ export class Workspace extends DurableObject<Env> {
   }
 
   override async fetch(req: Request) {
-    const { pathname } = new URL(req.url);
-    const authorization = req.headers.get("authorization") ?? "";
-    if (pathname.startsWith("/port/")) return await this.port(Number(pathname.split("/")[2]), authorization);
+    const { pathname, searchParams } = new URL(req.url);
+    const [kind = "", target = ""] = pathname.split("/").filter(Boolean);
+    const id = crypto.randomUUID();
+    if (kind === "port") {
+      const authorization = req.headers.get("authorization") ?? "";
+      return await this.bridge({ t: "open", id, port: Number(target), authorization });
+    }
+    const from = Number(searchParams.get("from"));
+    if (kind === "proc") return await this.bridge({ t: "attach", id, key: target, from });
     if (this.kv.get("id") === undefined) return Response.json({ error: "not found" }, { status: 404 });
     if (pathname.endsWith("/agent.js")) return new Response(script, { headers: { "content-type": "text/javascript" } });
     for (const ws of this.ctx.getWebSockets()) ws.close(4000, "replaced");
@@ -244,13 +229,13 @@ export class Workspace extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  async port(port: number, authorization: string) {
+  async bridge(m: Extract<ToAgent, { t: "open" | "attach" }>) {
     await this.up();
-    const id = crypto.randomUUID();
+    const { id } = m;
     const { 0: client, 1: server } = new WebSocketPair();
     server.accept();
     this.bridges.set(id, server);
-    this.need({ t: "open", id, port, authorization });
+    this.need(m);
     server.addEventListener("message", (e) => {
       this.send({ t: "msg", id, data: String(e.data) });
     });
@@ -279,41 +264,21 @@ export class Workspace extends DurableObject<Env> {
 
   webSocketMessage(_ws: WebSocket, raw: string | ArrayBuffer) {
     const m = parse(raw instanceof ArrayBuffer ? new TextDecoder().decode(raw) : raw);
-    if (m.t === "hello") return this.hello(m.cwd, m.home, m.procs);
+    if (m.t === "hello") return this.hello(m.cwd, m.home);
     if (m.t === "reply") {
       this.replies.get(m.id)?.({ code: m.code, out: m.out });
       this.replies.delete(m.id);
       return;
     }
     if (m.t === "msg") return this.bridges.get(m.id)?.send(m.data);
-    if (m.t === "close") {
-      this.bridges.get(m.id)?.close();
-      this.bridges.delete(m.id);
-      return;
-    }
-    const p = this.procs.get(m.id);
-    if (!p) return;
-    if (m.t === "exit") return this.end(m.id);
-    if (m.seq <= p.seq) return;
-    p.seq = m.seq;
-    void p.out.write(enc.encode(m.data));
+    this.bridges.get(m.id)?.close(m.code);
+    this.bridges.delete(m.id);
   }
 
-  hello(cwd: string, home: string, live: readonly { id: string; seq: number }[]) {
+  hello(cwd: string, home: string) {
     this.kv.put("dirs", { cwd, home });
     if (this.kv.get("offline") !== undefined) this.ctx.waitUntil(this.notify("reconnected"));
     this.kv.delete("offline");
-    const alive = new Set(live.map((r) => r.id));
-    for (const id of this.procs.keys()) if (!alive.has(id)) this.end(id);
-    for (const r of live) {
-      const p = this.procs.get(r.id);
-      this.send(p ? { t: "resume", id: r.id, from: p.seq + 1 } : { t: "kill", id: r.id });
-    }
-  }
-
-  end(id: string) {
-    void this.procs.get(id)?.out.close();
-    this.procs.delete(id);
   }
 
   drop() {
@@ -327,7 +292,6 @@ export class Workspace extends DurableObject<Env> {
     if (this.socket !== undefined) return;
     this.kv.delete("offline");
     await this.notify("lost");
-    for (const id of this.procs.keys()) this.end(id);
     if (this.container && this.box.running) await this.pause();
   }
 
@@ -348,6 +312,8 @@ export class Workspace extends DurableObject<Env> {
 
 export class Intercept extends WorkerEntrypoint<Env, { workspace: string }> {
   override async fetch(req: Request) {
+    const { pathname } = new URL(req.url);
+    if (pathname !== "/connect" && pathname !== "/agent.js") return new Response(null, { status: 404 });
     return await this.ctx.exports.Workspace.getByName(this.ctx.props.workspace).fetch(req);
   }
 }

@@ -94,10 +94,10 @@ export class Claude extends Harness<Out> {
     for (const s of r?.mcpServers ?? []) this.mcpStatus(s);
   }
 
-  async start() {
+  async start(fresh: boolean) {
     const t = Date.now();
-    await this.control({ subtype: "initialize" });
-    if (this.agent.mcp) await this.servers(this.agent.mcp);
+    if (fresh) await this.control({ subtype: "initialize" });
+    if (fresh && this.agent.mcp) await this.servers(this.agent.mcp);
     this.io.emit({
       type: "agent.ready",
       runtime: "claude-code",
@@ -106,7 +106,6 @@ export class Claude extends Harness<Out> {
       startup_ms: Date.now() - t,
       resumed: this.io.get("id") !== undefined,
     });
-    this.recover();
   }
 
   async apply(next: Agent) {

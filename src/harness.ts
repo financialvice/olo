@@ -96,7 +96,7 @@ export abstract class Harness<M> {
   readonly pending = new Map<Id, (m: M) => void>();
   protected readonly jsonrpc: string | undefined = "2.0";
   readonly socket: boolean = false;
-  next = 1;
+  next = Date.now();
   running = false;
   stopped = false;
   started = 0;
@@ -167,10 +167,10 @@ export abstract class Harness<M> {
     this.first = -1;
   }
 
-  recover() {
+  recover(fresh: boolean) {
     if (this.io.get("turn") === undefined) return;
     this.adopt();
-    this.complete({ error: "harness restarted" });
+    if (fresh) this.complete({ error: "harness restarted" });
   }
 
   markFirst() {

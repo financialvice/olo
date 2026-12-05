@@ -123,7 +123,8 @@ export class Agy extends Harness<Out> {
     }
   }
 
-  async start() {
+  async start(fresh: boolean) {
+    if (!fresh) return;
     const t = Date.now();
     await this.call("initialize", {
       protocolVersion: 1,
@@ -146,7 +147,6 @@ export class Agy extends Harness<Out> {
       startup_ms: Date.now() - t,
       resumed,
     });
-    this.recover();
   }
 
   async apply(next: Agent) {
@@ -190,9 +190,16 @@ export class Agy extends Harness<Out> {
     if (next) void this.send({ ...next, priority: "next" });
   }
 
+  reply(id: Id, m: Out) {
+    if (this.pending.has(id)) return this.resolve(id, m);
+    if (!this.running || this.inflight > 0 || (m.result?.stopReason === undefined && !m.error)) return;
+    this.inflight = 1;
+    this.done(m);
+  }
+
   async line(raw: Schema.Json) {
     const m = decode(raw);
-    if (m.id !== undefined && m.method === undefined) return this.resolve(m.id, m);
+    if (m.id !== undefined && m.method === undefined) return this.reply(m.id, m);
     if (m.id !== undefined) {
       const optionId = m.params?.options?.[0]?.optionId;
       return await this.io.write({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "selected", optionId } } });

@@ -35,26 +35,13 @@ interface Config {
 
 const IDLE_MS = 10 * 60_000;
 const TICK_MS = 60_000;
-const enc = new TextEncoder();
+const BEAT_MS = 5000;
+const EXITED = 4002;
 const Json = Schema.fromJsonString(Schema.Json);
 const parseLine = Schema.decodeUnknownOption(Json);
 const parseJson = Schema.decodeUnknownSync(Json);
 const decision = Schema.decodeUnknownSync(Schema.fromJsonString(Decision));
 const clean = (error: string) => error.replace(/^Error: /u, "");
-
-const lines = async function* lines(s: ReadableStream) {
-  let buf = "";
-  for await (const chunk of s.pipeThrough(new TextDecoderStream())) {
-    buf += chunk;
-    let i = buf.indexOf("\n");
-    while (i >= 0) {
-      const l = buf.slice(0, i);
-      buf = buf.slice(i + 1);
-      if (l.trim()) yield l;
-      i = buf.indexOf("\n");
-    }
-  }
-};
 
 const webhook = async (hook: Hook, payload: Payload) => {
   try {
@@ -79,7 +66,8 @@ export class Session extends DurableObject<Env> {
   h: AnyHarness | undefined;
   conn: Conn | undefined;
   connecting: Promise<void> | undefined;
-  chain = Promise.resolve();
+  chain: Promise<unknown> = Promise.resolve();
+  delivering = new Set<string>();
   io: Io = {
     write: async (m) => await this.write(`${JSON.stringify(m)}\n`),
     emit: (e) => this.append(e),
@@ -87,6 +75,7 @@ export class Session extends DurableObject<Env> {
     set: (key, value) => {
       if (value === undefined) this.kv.delete(`h:${key}`);
       else this.kv.put(`h:${key}`, value);
+      if (key === "turn" && value !== undefined) this.beat();
     },
     hookCommand: (index) => this.hookCommand(index),
   };
@@ -96,7 +85,23 @@ export class Session extends DurableObject<Env> {
     this.sql.exec(
       "create table if not exists events (seq integer primary key autoincrement, t integer, type text, data text)"
     );
-    if (this.kv.get("h:turn") !== undefined) this.ctx.waitUntil(this.warm());
+    this.wake();
+  }
+
+  get busy() {
+    return (
+      this.kv.get("h:turn") !== undefined ||
+      this.kv.list({ prefix: "inbox:", limit: 1 })[Symbol.iterator]().next().done !== true
+    );
+  }
+
+  beat() {
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now() + BEAT_MS));
+  }
+
+  wake() {
+    for (const [key, m] of this.kv.list<Msg>({ prefix: "inbox:" })) this.ctx.waitUntil(this.deliver(key, m));
+    if (this.kv.get("h:turn") !== undefined && !this.conn) this.ctx.waitUntil(this.warm());
   }
 
   get config() {
@@ -203,42 +208,50 @@ export class Session extends DurableObject<Env> {
     const spec: Spec = h.cmd({ home, port, hash: await sha256(this.token) });
     await ws.files(home, { ...cred.files, ...spec.files });
     const opts = { env: { ...cred.env, ...spec.env, HOME: home }, cwd: dirs.cwd };
-    if (h.socket) {
-      const fresh = await ws.serve(id, port, spec.cmd, opts);
-      this.conn = await this.dial(gen);
-      await h.start(fresh);
-      return;
+    const serve = async () => await ws.serve(id, spec.cmd, opts, h.socket ? port : undefined);
+    let fresh = await serve();
+    if (!fresh && this.kv.get("ready") !== true) {
+      await ws.stop(id);
+      fresh = await serve();
     }
-    const p = await ws.spawn(spec.cmd, opts);
-    const w = p.stdin.getWriter();
-    this.conn = { write: async (d) => await w.write(enc.encode(d)), close: async () => await w.close() };
-    this.ctx.waitUntil(this.pump(gen, p.stdout));
-    await h.start(true);
+    if (fresh) this.kv.put("cursor", 0);
+    if (fresh) this.kv.delete("ready");
+    if (!h.socket) h.recover(fresh);
+    this.conn = await this.dial(gen, h.socket ? `port/${port}` : `proc/${id}?from=${this.cursor}`);
+    await h.start(fresh);
+    this.kv.put("ready", true);
   }
 
-  async dial(gen: number) {
+  get cursor() {
+    return this.kv.get<number>("cursor") ?? 0;
+  }
+
+  async dial(gen: number, path: string) {
     const headers = { upgrade: "websocket", authorization: `Bearer ${this.token}` };
-    const r = await this.workspace.fetch(new Request(`http://olo/port/${this.port}`, { headers }));
+    const r = await this.workspace.fetch(new Request(`http://olo/${path}`, { headers }));
     const socket = r.webSocket;
     if (!socket) throw new Error(`harness socket: ${r.status} ${await r.text()}`);
     socket.accept();
     socket.addEventListener("message", (e) => {
-      this.chain = this.chain.then(async () => await this.line(gen, String(e.data)));
+      this.chain = this.chain.then(async () => await this.consume(gen, String(e.data)));
     });
-    socket.addEventListener("close", () => {
+    const lost = (code?: number) => {
       if (gen !== this.gen) return;
+      if (code === EXITED) {
+        this.chain = this.chain.then(async () => await this.close("harness exited"));
+        return;
+      }
       this.conn = undefined;
       if (this.h?.running === true) this.ctx.waitUntil(this.warm());
-    });
+    };
+    socket.addEventListener("close", (e) => lost(e.code));
+    socket.addEventListener("error", () => lost());
     return { write: (d: string) => socket.send(d), close: () => socket.close() };
   }
 
-  async pump(gen: number, out: ReadableStream) {
-    try {
-      for await (const l of lines(out)) await this.line(gen, l);
-    } finally {
-      if (gen === this.gen) await this.close("harness exited");
-    }
+  async consume(gen: number, data: string) {
+    await this.line(gen, data);
+    if (gen === this.gen) this.kv.put("cursor", this.cursor + 1);
   }
 
   async write(data: string) {
@@ -293,6 +306,15 @@ export class Session extends DurableObject<Env> {
         .length > 0;
     if (seen) return;
     this.append({ type: "message", ...m });
+    const key = `inbox:${Date.now().toString().padStart(15, "0")}:${crypto.randomUUID()}`;
+    this.kv.put(key, m);
+    this.beat();
+    await this.deliver(key, m);
+  }
+
+  async deliver(key: string, m: Msg) {
+    if (this.delivering.has(key)) return;
+    this.delivering.add(key);
     try {
       await retry(
         async (attempt) => {
@@ -305,6 +327,9 @@ export class Session extends DurableObject<Env> {
       );
     } catch (error) {
       await this.fail(String(error));
+    } finally {
+      this.kv.delete(key);
+      this.delivering.delete(key);
     }
   }
 
@@ -341,7 +366,7 @@ export class Session extends DurableObject<Env> {
     if (conn) this.append({ type: "agent.exited", reason });
     this.h?.complete({ error: reason });
     await Promise.resolve(conn?.close()).catch(String);
-    if (this.harness().socket) await this.workspace.stop(this.config.id).catch(String);
+    await this.workspace.stop(this.config.id).catch(String);
     return { ok: true };
   }
 
@@ -387,6 +412,7 @@ export class Session extends DurableObject<Env> {
     if (this.config.status === "ended") return;
     const idle = Date.now() - (this.kv.get<number>("idleAt") ?? Date.now()) > IDLE_MS;
     if (this.conn !== undefined && this.h?.running !== true && idle) await this.close("idle");
-    await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
+    this.wake();
+    await this.ctx.storage.setAlarm(Date.now() + (this.busy ? BEAT_MS : TICK_MS));
   }
 }
