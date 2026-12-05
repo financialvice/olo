@@ -5,6 +5,7 @@ import { AgentPatch, Cred, Exec, Msg, NewKey, NewSession, NewWorkspace, Restart 
 import type { HarnessName, Kind, Model } from "./api.ts";
 import { refresh } from "./codex.ts";
 import ui from "./ui.html";
+import type { Indexed } from "./users.ts";
 import { quote, scoped, sha256, write } from "./util.ts";
 
 export { Session } from "./session.ts";
@@ -37,11 +38,31 @@ const createWorkspace = async (ctx: ExecutionContext, user: string, from?: strin
   const id = crypto.randomUUID();
   const snapshot =
     from === undefined ? undefined : await ctx.exports.Workspace.getByName(scoped(user, from)).snapshot();
+  await ctx.exports.User.getByName(user).index("workspace", id);
   return await ctx.exports.Workspace.getByName(scoped(user, id)).init(id, scoped(user, id), kind, snapshot);
+};
+
+const listing = async (ctx: ExecutionContext, user: string, kind: Indexed) => {
+  const items = await ctx.exports.User.getByName(user).indexed(kind);
+  const info = async ({ id, created }: { id: string; created: number }) => {
+    const name = scoped(user, id);
+    const i =
+      kind === "workspace"
+        ? await ctx.exports.Workspace.getByName(name).info()
+        : await ctx.exports.Session.getByName(name).info();
+    return { ...i, created };
+  };
+  const all = await Promise.allSettled(items.map(info));
+  return json(all.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])));
+};
+
+const drop = async (ctx: ExecutionContext, user: string, kind: Indexed, id: string) => {
+  await ctx.exports.User.getByName(user).index(kind, id, false);
 };
 
 const workspaces = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
   const [, id, sub = "", ...rest] = url.pathname.split("/").filter(Boolean);
+  if (id === undefined && req.method === "GET") return await listing(ctx, user, "workspace");
   if (id === undefined) {
     const b = body.workspace(await req.text());
     const w = await createWorkspace(ctx, user, b.from, b.kind);
@@ -50,6 +71,7 @@ const workspaces = async (req: Request, ctx: ExecutionContext, user: string, url
   }
   const w = ctx.exports.Workspace.getByName(scoped(user, id));
   if (sub === "connect" || sub === "agent.js") return await w.fetch(req);
+  if (!sub && req.method === "DELETE") await drop(ctx, user, "workspace", id);
   if (!sub) return json(req.method === "DELETE" ? await w.destroy() : await w.info());
   if (sub === "pause") return json(await w.pause());
   if (sub === "exec") return json(await w.run(body.exec(await req.text()).cmd));
@@ -70,17 +92,20 @@ const createSession = async (req: Request, ctx: ExecutionContext, user: string, 
   const created = b.workspace === undefined ? await createWorkspace(ctx, user) : undefined;
   const workspace = b.workspace ?? created?.id ?? "";
   const s = ctx.exports.Session.getByName(scoped(user, sid));
+  await ctx.exports.User.getByName(user).index("session", sid);
   return json(await s.create(sid, { ...b, workspace, origin: url.origin, user }), 201);
 };
 
 const sessions = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
   const [, id, sub = ""] = url.pathname.split("/").filter(Boolean);
+  if (id === undefined && req.method === "GET") return await listing(ctx, user, "session");
   if (id === undefined) return await createSession(req, ctx, user, url);
   const s = ctx.exports.Session.getByName(scoped(user, id));
   const q = url.searchParams;
   const route = `${req.method} ${sub}`;
   if (route === "GET ") return json(await s.info());
   if (route === "PATCH ") return json(await s.update(body.patch(await req.text())));
+  if (route === "DELETE ") await drop(ctx, user, "session", id);
   if (route === "DELETE ") return json(await s.end());
   if (route === "GET events") {
     const wait = Math.min(Number(q.get("wait") ?? 0), 55) * 1000;

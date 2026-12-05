@@ -5,251 +5,933 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>olo</title>
     <style>
+      :root {
+        --bg: #fafafa;
+        --panel: #fff;
+        --line: #e7e7e7;
+        --text: #1a1a1a;
+        --muted: #8a8a8a;
+        --faint: #f2f2f2;
+        --mono: ui-monospace, "SF Mono", Menlo, monospace;
+      }
       * {
         box-sizing: border-box;
       }
       body {
         margin: 0;
         height: 100dvh;
-        display: flex;
-        flex-direction: column;
+        display: grid;
+        grid-template-columns: 260px 1fr;
         font:
-          13px/1.5 ui-monospace,
-          Menlo,
-          monospace;
-        background: #fafafa;
-        color: #222;
+          14px/1.5 system-ui,
+          -apple-system,
+          sans-serif;
+        color: var(--text);
+        background: var(--bg);
       }
-      header,
-      form {
-        display: flex;
-        gap: 6px;
-        padding: 8px;
-        align-items: center;
-        flex-wrap: wrap;
-      }
-      header {
-        border-bottom: 1px solid #e5e5e5;
-      }
-      form {
-        border-top: 1px solid #e5e5e5;
-      }
+      button,
       input,
       select,
-      button,
       textarea {
         font: inherit;
-        padding: 4px 8px;
-        border: 1px solid #ccc;
-        border-radius: 4px;
-        background: #fff;
         color: inherit;
       }
       button {
+        border: 1px solid var(--line);
+        background: var(--panel);
+        border-radius: 6px;
+        padding: 4px 10px;
         cursor: pointer;
       }
       button:hover {
-        background: #f0f0f0;
+        background: var(--faint);
+      }
+      button.primary {
+        background: var(--text);
+        color: #fff;
+        border-color: var(--text);
+      }
+      button.primary:hover {
+        background: #333;
+      }
+      button.ghost {
+        border-color: transparent;
+        background: transparent;
+        color: var(--muted);
+      }
+      button.ghost:hover {
+        color: var(--text);
+        background: var(--faint);
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      input,
+      select,
+      textarea {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 6px 8px;
+        background: var(--panel);
       }
       textarea {
-        flex: 1;
         resize: none;
+        width: 100%;
       }
-      #log {
-        flex: 1;
+      code,
+      pre,
+      .mono {
+        font-family: var(--mono);
+        font-size: 12.5px;
+      }
+      aside {
+        border-right: 1px solid var(--line);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        background: var(--panel);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 14px 6px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+      .section {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 14px 4px;
+        color: var(--muted);
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .list {
         overflow: auto;
-        padding: 12px 16px;
+        padding: 0 6px;
       }
-      .e {
-        white-space: pre-wrap;
-        word-break: break-word;
+      .list.grow {
+        flex: 1;
       }
-      .dim {
-        color: #aaa;
+      .item {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        padding: 6px 8px;
+        border-radius: 6px;
+        cursor: pointer;
       }
-      .you {
-        margin-top: 14px;
+      .item:hover {
+        background: var(--faint);
+      }
+      .item.on {
+        background: #ececec;
+      }
+      .item .name {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .item .meta {
+        color: var(--muted);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .empty {
+        color: var(--muted);
+        padding: 6px 8px;
+        font-size: 13px;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex: none;
+        border: 1.5px solid #bbb;
+      }
+      .dot.live {
+        background: var(--text);
+        border-color: var(--text);
+      }
+      .dot.busy {
+        background: var(--text);
+        border-color: var(--text);
+        animation: pulse 1.2s infinite;
+      }
+      .dot.off {
+        border-style: dashed;
+      }
+      @keyframes pulse {
+        50% {
+          opacity: 0.25;
+        }
+      }
+      main {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 12px 20px;
+        border-bottom: 1px solid var(--line);
+        background: var(--panel);
+        min-height: 56px;
+      }
+      .top h1 {
+        font-size: 15px;
+        margin: 0;
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
         font-weight: 600;
       }
+      .chip {
+        font-size: 12px;
+        color: var(--muted);
+        border: 1px solid var(--line);
+        border-radius: 99px;
+        padding: 1px 8px;
+        white-space: nowrap;
+      }
+      .scroll {
+        flex: 1;
+        overflow: auto;
+      }
+      .col {
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 24px 20px 40px;
+      }
+      .you {
+        background: var(--faint);
+        border-radius: 10px;
+        padding: 10px 14px;
+        margin: 22px 0 10px;
+        white-space: pre-wrap;
+      }
       .reply {
-        margin: 6px 0;
-        padding: 8px 10px;
-        background: #fff;
-        border: 1px solid #e5e5e5;
-        border-radius: 6px;
+        white-space: pre-wrap;
+        margin: 10px 0 4px;
+      }
+      .reply pre {
+        background: var(--faint);
+        padding: 10px 12px;
+        border-radius: 8px;
+        overflow: auto;
+        white-space: pre;
+      }
+      .reply code {
+        background: var(--faint);
+        padding: 1px 4px;
+        border-radius: 4px;
+      }
+      .reply pre code {
+        background: none;
+        padding: 0;
       }
       .err {
-        color: #a00;
+        color: #a11;
+        white-space: pre-wrap;
+        margin: 10px 0;
       }
-      #status {
-        margin-left: auto;
-        color: #888;
+      .note {
+        color: var(--muted);
+        font-size: 12px;
+        margin: 4px 0;
+      }
+      details.steps {
+        margin: 6px 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      details.steps summary {
+        cursor: pointer;
+        list-style: none;
+        user-select: none;
+      }
+      details.steps summary::before {
+        content: "▸ ";
+      }
+      details.steps[open] summary::before {
+        content: "▾ ";
+      }
+      details.steps .step {
+        font-family: var(--mono);
+        font-size: 12px;
+        padding: 1px 0 1px 14px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .composer {
+        border-top: 1px solid var(--line);
+        background: var(--panel);
+      }
+      .composer .col {
+        padding: 12px 20px;
+        display: flex;
+        gap: 8px;
+        align-items: flex-end;
+      }
+      .form {
+        display: grid;
+        gap: 14px;
+      }
+      .form label {
+        display: grid;
+        gap: 4px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .seg {
+        display: inline-flex;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        overflow: hidden;
+        width: fit-content;
+      }
+      .seg button {
+        border: 0;
+        border-radius: 0;
+      }
+      .seg button.on {
+        background: var(--text);
+        color: #fff;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 16px;
+      }
+      .kv {
+        display: grid;
+        grid-template-columns: 110px 1fr;
+        gap: 6px 12px;
+        font-size: 13px;
+      }
+      .kv div:nth-child(odd) {
+        color: var(--muted);
+      }
+      .cmd {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        background: var(--faint);
+        border-radius: 8px;
+        padding: 8px 10px;
+      }
+      .cmd code {
+        flex: 1;
+        overflow: auto;
+        white-space: nowrap;
+      }
+      @media (max-width: 720px) {
+        body {
+          grid-template-columns: 1fr;
+        }
+        aside {
+          display: none;
+        }
       }
     </style>
   </head>
   <body>
-    <header>
-      <input id="key" type="password" placeholder="olo key" size="10" />
-      <select id="harness">
-        <option>claude</option>
-        <option>codex</option>
-        <option>agy</option>
-      </select>
-      <select id="account"></select>
-      <select id="model"></select>
-      <select id="effort"></select>
-      <input id="workspace" placeholder="workspace (new)" size="16" />
-      <button id="new">new session</button>
-      <span id="status"></span>
-    </header>
-    <div id="log"></div>
-    <form id="form">
-      <textarea id="text" rows="2" placeholder="message (enter to send)"></textarea>
-      <button>send</button>
-      <button type="button" id="stop">stop</button>
-    </form>
+    <aside>
+      <div class="brand">olo <button class="ghost" id="keybtn" title="API key">key</button></div>
+      <div class="section">Workspaces <button class="ghost" id="neww" title="New workspace">+</button></div>
+      <div class="list" id="workspaces" style="max-height: 35%"></div>
+      <div class="section">Sessions <button class="ghost" id="news" title="New session">+</button></div>
+      <div class="list grow" id="sessions"></div>
+    </aside>
+    <main id="main"></main>
     <script type="module">
       const $ = (id) => document.getElementById(id);
-      const log = $("log");
-      let sid = location.hash.slice(1);
-      let after = 0;
-      let loop = 0;
+      const h = (tag, props = {}, ...kids) => {
+        const el = document.createElement(tag);
+        for (const [k, v] of Object.entries(props)) {
+          if (v === undefined || v === false) continue;
+          if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+          else if (k === "class") el.className = v;
+          else if (k in el) el[k] = v;
+          else el.setAttribute(k, v);
+        }
+        el.append(...kids.flat(Infinity).filter((x) => x !== null && x !== undefined && x !== false));
+        return el;
+      };
+      const short = (id) => id.slice(0, 6);
+      const ago = (t) => {
+        const s = Math.max(0, (Date.now() - t) / 1000);
+        if (s < 60) return "now";
+        if (s < 3600) return `${Math.floor(s / 60)}m`;
+        if (s < 86400) return `${Math.floor(s / 3600)}h`;
+        return `${Math.floor(s / 86400)}d`;
+      };
+      const brief = (v, n = 140) =>
+        (typeof v === "string" ? v : JSON.stringify(v ?? "")).replace(/\s+/g, " ").slice(0, n);
+      const where = () => {
+        const [kind, id = ""] = location.hash.slice(1).split(":");
+        return { kind, id };
+      };
 
-      $("key").value = localStorage.getItem("olo") ?? "";
-      let all = [];
-      const fill = (id, values) => {
-        const keep = $(id).value;
-        $(id).replaceChildren(new Option("default", ""), ...values.map(([v, label]) => new Option(label ?? v, v)));
-        if (values.some(([v]) => v === keep)) $(id).value = keep;
-      };
-      const account = () => all.find((a) => a.name === $("account").value);
-      const model = () => account()?.models.find((m) => m.id === $("model").value);
-      const efforts = () =>
-        fill(
-          "effort",
-          (model()?.efforts ?? []).map((e) => [e])
-        );
-      const models = () => {
-        fill(
-          "model",
-          (account()?.models ?? []).map((m) => [m.id, m.name])
-        );
-        efforts();
-      };
-      const pick = () => {
-        const h = $("harness").value;
-        const mine = all.filter((a) => a.harness === null || a.harness === h);
-        $("account").replaceChildren(...mine.map((a) => new Option(a.name)));
-        const exact = mine.find((a) => a.name === h);
-        if (exact) $("account").value = exact.name;
-        models();
-      };
-      const accounts = async () => {
-        all = await api("/accounts").catch(() => []);
-        pick();
-      };
-      $("account").onchange = models;
-      $("model").onchange = efforts;
-      $("key").onchange = () => {
-        localStorage.setItem("olo", $("key").value);
-        accounts();
-      };
-      $("harness").onchange = pick;
+      const state = { key: localStorage.getItem("olo") ?? "", workspaces: [], sessions: [], accounts: [], loop: 0 };
 
-      const api = async (path, body) => {
+      const api = async (path, body, method) => {
         const r = await fetch(path, {
-          method: body ? "POST" : "GET",
-          headers: { authorization: `Bearer ${$("key").value}`, "content-type": "application/json" },
+          method: method ?? (body ? "POST" : "GET"),
+          headers: { authorization: `Bearer ${state.key}`, "content-type": "application/json" },
           body: body && JSON.stringify(body),
         });
-        const j = await r.json();
-        if (!r.ok) throw new Error(j.error ?? r.status);
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error ?? `${r.status}`);
         return j;
       };
 
-      const line = (text, cls = "") => {
-        const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
-        const d = document.createElement("div");
-        d.className = `e ${cls}`;
-        d.textContent = text;
-        log.append(d);
-        if (stick) log.scrollTop = log.scrollHeight;
+      const go = (hash) => {
+        if (location.hash.slice(1) === hash) route();
+        else location.hash = hash;
       };
 
-      const status = (s) => ($("status").textContent = sid ? `${sid.slice(0, 8)} · ${s}` : s);
+      const wsLabel = (w) => (w.kind === "remote" ? "remote" : "cloud");
+      const wsDot = (w) => (w.kind === "remote" ? (w.connected ? "live" : "off") : w.running ? "live" : "");
+      const wsState = (w) => {
+        if (w.kind === "remote") return w.connected ? "connected" : "offline";
+        if (w.running) return "running";
+        return w.paused ? "paused" : "stopped";
+      };
+      const sDot = (s) => (s.status === "ended" ? "off" : s.running ? "busy" : s.connected ? "live" : "");
+      const focused = () => {
+        const { kind, id } = where();
+        if (kind === "w" || kind === "new") return id || undefined;
+        return state.sessions.find((s) => s.id === id)?.workspace;
+      };
 
-      const render = ({ type, data: d }) => {
-        if (type === "message") return line(d.text, "you");
-        if (type === "turn.started") return status("working");
-        if (type === "session.idle") return status("idle");
-        if (type === "turn.completed") {
-          line(d.error ?? d.result ?? "", d.error ? "reply err" : "reply");
-          const cost = d.cost_usd ? ` · $${d.cost_usd.toFixed(4)}` : "";
-          return line(`${(d.duration_ms / 1000).toFixed(1)}s${cost}`, "dim");
+      const sidebar = () => {
+        const { id } = where();
+        const ws = focused();
+        $("workspaces").replaceChildren(
+          ...(state.workspaces.length
+            ? state.workspaces.map((w) =>
+                h(
+                  "div",
+                  {
+                    class: `item ${w.id === ws ? "on" : ""}`,
+                    onclick: () => go(where().kind === "w" && w.id === ws ? "" : `w:${w.id}`),
+                  },
+                  h("span", { class: `dot ${wsDot(w)}` }),
+                  h("span", { class: "name mono" }, short(w.id)),
+                  h("span", { class: "meta" }, `${wsLabel(w)} · ${wsState(w)}`)
+                )
+              )
+            : [h("div", { class: "empty" }, "No workspaces yet")])
+        );
+        const sessions = state.sessions.filter((s) => !ws || s.workspace === ws);
+        $("sessions").replaceChildren(
+          ...(sessions.length
+            ? sessions.map((s) =>
+                h(
+                  "div",
+                  { class: `item ${s.id === id ? "on" : ""}`, onclick: () => go(`s:${s.id}`), title: s.title ?? "" },
+                  h("span", { class: `dot ${sDot(s)}` }),
+                  h("span", { class: "name" }, s.title ?? "New session"),
+                  h("span", { class: "meta" }, `${s.agent.harness} · ${ago(s.updated ?? s.created)}`)
+                )
+              )
+            : [h("div", { class: "empty" }, ws ? "No sessions in this workspace" : "No sessions yet")])
+        );
+      };
+
+      const refresh = async () => {
+        if (!state.key) return;
+        const [w, s] = await Promise.all([api("/workspaces"), api("/sessions")]);
+        state.workspaces = w;
+        state.sessions = s;
+        sidebar();
+      };
+
+      const view = (top, body, composer) => {
+        state.loop += 1;
+        $("main").replaceChildren(
+          h("div", { class: "top" }, ...top),
+          h("div", { class: "scroll", id: "scroll" }, h("div", { class: "col", id: "col" }, ...body)),
+          composer ?? ""
+        );
+      };
+      const failed = (title) => (e) => view([h("h1", {}, title)], [h("div", { class: "err" }, e.message)]);
+
+      const keyView = () => {
+        const input = h("input", { type: "password", placeholder: "olo_…", value: state.key });
+        const save = async () => {
+          state.key = input.value.trim();
+          localStorage.setItem("olo", state.key);
+          await boot();
+          go("");
+        };
+        input.onkeydown = (e) => {
+          if (e.key === "Enter") save();
+        };
+        view(
+          [h("h1", {}, "API key")],
+          [
+            h(
+              "div",
+              { class: "card form" },
+              h("div", {}, "Paste an olo API key. It stays in this browser."),
+              input,
+              h("div", { class: "row" }, h("button", { class: "primary", onclick: save }, "Save"))
+            ),
+          ]
+        );
+        input.focus();
+      };
+
+      const connectCmd = (id, key) =>
+        `export OLO_KEY=${key}; curl -fsSL ${location.origin}/connect | OLO_WORKSPACE=${id} sh`;
+
+      const workspaceView = async (id) => {
+        const w = state.workspaces.find((x) => x.id === id) ?? (await api(`/workspaces/${id}`));
+        const act = (label, fn) =>
+          h(
+            "button",
+            {
+              onclick: async (e) => {
+                e.target.disabled = true;
+                await fn().catch((err) => alert(err.message));
+                await refresh();
+                route();
+              },
+            },
+            label
+          );
+        const remove = h(
+          "button",
+          {
+            onclick: async () => {
+              if (!confirm("Delete this workspace and everything in it?")) return;
+              await api(`/workspaces/${id}`, undefined, "DELETE").catch((err) => alert(err.message));
+              await refresh();
+              go("");
+            },
+          },
+          "Delete"
+        );
+        const sessions = state.sessions.filter((s) => s.workspace === id);
+        view(
+          [
+            h("span", { class: `dot ${wsDot(w)}` }),
+            h("h1", { class: "mono" }, w.id),
+            h("span", { class: "chip" }, wsLabel(w)),
+            h("span", { class: "chip" }, wsState(w)),
+            w.kind !== "remote" && w.running ? act("Pause", () => api(`/workspaces/${id}/pause`, {})) : null,
+            remove,
+          ],
+          [
+            w.kind === "remote" && !w.connected
+              ? h(
+                  "div",
+                  { class: "card form", style: "margin-bottom: 14px" },
+                  h("div", {}, "Run this on the machine you want to use as this workspace:"),
+                  h(
+                    "div",
+                    { class: "cmd" },
+                    h("code", {}, connectCmd(id, "olo_••••")),
+                    h(
+                      "button",
+                      {
+                        onclick: (e) => {
+                          navigator.clipboard.writeText(connectCmd(id, state.key));
+                          e.target.textContent = "Copied";
+                        },
+                      },
+                      "Copy"
+                    )
+                  )
+                )
+              : null,
+            h(
+              "div",
+              { class: "card kv" },
+              h("div", {}, "Kind"),
+              h("div", {}, w.kind === "remote" ? "Your machine" : "Cloud container"),
+              h("div", {}, "Status"),
+              h("div", {}, wsState(w)),
+              h("div", {}, "Directory"),
+              h("div", { class: "mono" }, w.cwd ?? "—"),
+              h("div", {}, "Sessions"),
+              h("div", {}, String(sessions.length))
+            ),
+            h(
+              "div",
+              { class: "row", style: "margin-top: 14px" },
+              h("button", { class: "primary", onclick: () => go(`new:${id}`) }, "New session here")
+            ),
+          ]
+        );
+      };
+
+      const newWorkspaceView = () => {
+        const make = (body) => async (e) => {
+          e.target.disabled = true;
+          try {
+            const w = await api("/workspaces", body);
+            await refresh();
+            go(`w:${w.id}`);
+          } catch (err) {
+            e.target.disabled = false;
+            alert(err.message);
+          }
+        };
+        view(
+          [h("h1", {}, "New workspace")],
+          [
+            h(
+              "div",
+              { class: "card form" },
+              h(
+                "div",
+                {},
+                "A workspace is the machine your agents work in. Sessions in the same workspace share files."
+              ),
+              h(
+                "div",
+                { class: "row" },
+                h("button", { class: "primary", onclick: make({}) }, "Cloud container"),
+                h("button", { onclick: make({ kind: "remote" }) }, "My own machine")
+              )
+            ),
+          ]
+        );
+      };
+
+      const newSessionView = (workspace) => {
+        let harness = localStorage.getItem("olo.harness") ?? "claude";
+        const fill = (sel, values) => {
+          const keep = sel.value;
+          sel.replaceChildren(
+            h("option", { value: "" }, "default"),
+            ...values.map(([v, label]) => h("option", { value: v }, label ?? v))
+          );
+          if (values.some(([v]) => v === keep)) sel.value = keep;
+        };
+        const account = h("select", {});
+        const model = h("select", {});
+        const effort = h("select", {});
+        const seg = h("div", { class: "seg" });
+        const acct = () => state.accounts.find((a) => a.name === account.value);
+        const efforts = () =>
+          fill(
+            effort,
+            (acct()?.models.find((m) => m.id === model.value)?.efforts ?? []).map((e) => [e])
+          );
+        const models = () => {
+          fill(
+            model,
+            (acct()?.models ?? []).map((m) => [m.id, m.name])
+          );
+          efforts();
+        };
+        const choose = (name) => {
+          harness = name;
+          localStorage.setItem("olo.harness", name);
+          for (const b of seg.children) b.classList.toggle("on", b.textContent === name);
+          const mine = state.accounts.filter((a) => a.harness === null || a.harness === name);
+          account.replaceChildren(...mine.map((a) => h("option", { value: a.name }, a.name)));
+          if (mine.some((a) => a.name === name)) account.value = name;
+          models();
+        };
+        seg.append(...["claude", "codex", "agy"].map((n) => h("button", { onclick: () => choose(n) }, n)));
+        account.onchange = models;
+        model.onchange = efforts;
+        const place = h(
+          "select",
+          {},
+          h("option", { value: "" }, "New cloud workspace"),
+          ...state.workspaces.map((w) => h("option", { value: w.id }, `${short(w.id)} · ${wsLabel(w)} · ${wsState(w)}`))
+        );
+        place.value = workspace ?? "";
+        const text = h("textarea", { rows: 5, placeholder: "What should the agent do?" });
+        const start = h(
+          "button",
+          {
+            class: "primary",
+            onclick: async () => {
+              if (!text.value.trim()) return text.focus();
+              start.disabled = true;
+              try {
+                const s = await api("/sessions", {
+                  agent: { harness, model: model.value || undefined, effort: effort.value || undefined },
+                  account: account.value,
+                  workspace: place.value || undefined,
+                  input: text.value.trim(),
+                });
+                await refresh();
+                go(`s:${s.id}`);
+              } catch (err) {
+                start.disabled = false;
+                alert(err.message);
+              }
+            },
+          },
+          "Start"
+        );
+        text.onkeydown = (e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start.click();
+        };
+        view(
+          [h("h1", {}, "New session")],
+          [
+            h(
+              "div",
+              { class: "card form" },
+              h("label", {}, "Harness", seg),
+              h(
+                "div",
+                { class: "row" },
+                h("label", {}, "Account", account),
+                h("label", {}, "Model", model),
+                h("label", {}, "Effort", effort)
+              ),
+              h("label", {}, "Workspace", place),
+              text,
+              h("div", { class: "row" }, start, h("span", { class: "note" }, "⌘↵ to start"))
+            ),
+          ]
+        );
+        choose(harness);
+        text.focus();
+      };
+
+      const describe = (m) => {
+        const content = m?.message?.content;
+        if (Array.isArray(content)) {
+          return content
+            .map((c) => {
+              if (c.type === "text") return c.text;
+              if (c.type === "tool_use") return `${c.name} ${brief(c.input?.command ?? c.input?.file_path ?? c.input)}`;
+              if (c.type === "tool_result") return `↳ ${brief(c.content)}`;
+              return c.type;
+            })
+            .join(" ");
         }
-        if (type === "session.error") return line(d.message, "err");
-        const body = type === "agent.output" ? d.message : d;
-        line(`${type} ${JSON.stringify(body).slice(0, 180)}`, "dim");
+        const item = m?.params?.item;
+        if (item) return `${item.type} ${brief(item.command ?? item.text ?? "")}`;
+        const u = m?.params?.update;
+        if (u) return `${u.sessionUpdate} ${brief(u.title ?? (u.name ? `${u.name} ${brief(u.args)}` : ""))}`;
+        return brief(m);
       };
 
-      const poll = async (id, n) => {
-        while (n === loop) {
+      const inline = (text) => text.split(/`([^`\n]+)`/).map((part, i) => (i % 2 ? h("code", {}, part) : part));
+      const markdown = (text) =>
+        text
+          .split(/```[\w-]*\n?/)
+          .map((part, i) => (i % 2 ? h("pre", {}, h("code", {}, part.replace(/\n$/, ""))) : inline(part)));
+
+      const sessionView = async (id) => {
+        let s = state.sessions.find((x) => x.id === id) ?? (await api(`/sessions/${id}`));
+        const status = h("span", { class: "chip" });
+        const dot = h("span", { class: "dot" });
+        const stop = h("button", { onclick: () => api(`/sessions/${id}/interrupt`, {}) }, "Stop");
+        const end = h(
+          "button",
+          {
+            onclick: async () => {
+              if (!confirm("End this session?")) return;
+              await api(`/sessions/${id}`, undefined, "DELETE").catch((err) => alert(err.message));
+              await refresh();
+              go(`w:${s.workspace}`);
+            },
+          },
+          "End"
+        );
+        const text = h("textarea", { rows: 1, placeholder: "Message…   ↵ send · ⇧↵ newline" });
+        const send = h(
+          "button",
+          {
+            class: "primary",
+            onclick: async () => {
+              const t = text.value.trim();
+              if (!t) return;
+              text.value = "";
+              text.rows = 1;
+              await api(`/sessions/${id}/messages`, { text: t }).catch((err) => alert(err.message));
+            },
+          },
+          "Send"
+        );
+        const paint = () => {
+          status.textContent = s.status === "ended" ? "ended" : s.running ? "working" : "idle";
+          dot.className = `dot ${sDot(s)}`;
+          stop.disabled = !s.running;
+          send.disabled = s.status === "ended";
+          end.disabled = s.status === "ended";
+        };
+        text.oninput = () => {
+          text.rows = Math.min(8, text.value.split("\n").length);
+        };
+        text.onkeydown = (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            send.click();
+          }
+        };
+        const { agent } = s;
+        view(
+          [
+            dot,
+            h("h1", { title: s.title ?? "" }, s.title ?? "New session"),
+            h("span", { class: "chip" }, [agent.harness, agent.model, agent.effort].filter(Boolean).join(" · ")),
+            h(
+              "span",
+              {
+                class: "chip mono",
+                style: "cursor: pointer",
+                onclick: () => go(`w:${s.workspace}`),
+                title: "Open workspace",
+              },
+              short(s.workspace)
+            ),
+            status,
+            stop,
+            end,
+          ],
+          [],
+          h("div", { class: "composer" }, h("div", { class: "col" }, text, send))
+        );
+        paint();
+        text.focus();
+        const col = $("col");
+        const scroller = $("scroll");
+        let steps = null;
+        let count = 0;
+        const add = (el) => {
+          const stick = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 40;
+          col.append(el);
+          if (stick) scroller.scrollTop = scroller.scrollHeight;
+        };
+        const step = (label) => {
+          if (!steps) {
+            count = 0;
+            steps = h("details", { class: "steps" }, h("summary", {}, ""));
+            add(steps);
+          }
+          count += 1;
+          steps.firstChild.textContent = `${count} step${count === 1 ? "" : "s"}`;
+          steps.append(h("div", { class: "step", title: label }, label));
+        };
+        const set = (patch) => {
+          s = { ...s, ...patch };
+          paint();
+        };
+        const render = ({ type, data: d }) => {
+          if (type === "message") {
+            steps = null;
+            return add(h("div", { class: "you" }, d.text));
+          }
+          if (type === "turn.started") return set({ running: true });
+          if (type === "session.idle") return set({ running: false });
+          if (type === "session.ended") {
+            set({ status: "ended", running: false });
+            return add(h("div", { class: "note" }, "Session ended"));
+          }
+          if (type === "turn.completed") {
+            if (steps) steps.firstChild.textContent += ` · ${(d.duration_ms / 1000).toFixed(1)}s`;
+            steps = null;
+            if (d.error) return add(h("div", { class: "err" }, d.error));
+            const cost = d.cost_usd ? ` · $${d.cost_usd.toFixed(4)}` : "";
+            add(h("div", { class: "reply" }, markdown(d.result ?? "")));
+            return add(h("div", { class: "note" }, `${(d.duration_ms / 1000).toFixed(1)}s${cost}`));
+          }
+          if (type === "session.error") return add(h("div", { class: "err" }, d.message));
+          if (type === "agent.output") return step(describe(d.message));
+          if (type === "hook") return step(`hook ${d.on}${d.error ? ` ✗ ${d.error}` : ""}`);
+          if (type === "agent.ready")
+            return step(`${d.runtime} ready${d.resumed ? " (resumed)" : ""} · ${d.startup_ms}ms`);
+          if (type === "workspace.ready") return step(`workspace ready · ${d.ms}ms`);
+          if (type === "session.created") return;
+          return step(`${type} ${brief(d)}`);
+        };
+        const n = state.loop;
+        let after = 0;
+        while (n === state.loop) {
           try {
             const r = await api(`/sessions/${id}/events?after=${after}&wait=25`);
-            if (n !== loop) return;
+            if (n !== state.loop) return;
             r.events.forEach(render);
+            if (r.events.some((e) => ["turn.started", "turn.completed", "session.ended"].includes(e.type))) refresh();
             after = r.next;
-          } catch (e) {
-            line(String(e), "err");
+          } catch (err) {
+            add(h("div", { class: "err" }, err.message));
             await new Promise((ok) => setTimeout(ok, 3000));
           }
         }
       };
 
-      const open = (id) => {
-        sid = id;
-        location.hash = id;
-        after = 0;
-        log.textContent = "";
-        status("…");
-        poll(id, ++loop);
+      const home = () =>
+        view(
+          [h("h1", {}, "olo")],
+          [
+            h(
+              "div",
+              { class: "card form" },
+              h(
+                "div",
+                {},
+                state.sessions.length ? "Pick a session on the left, or start a new one." : "Start your first session."
+              ),
+              h("div", { class: "row" }, h("button", { class: "primary", onclick: () => go("new:") }, "New session"))
+            ),
+          ]
+        );
+
+      const route = () => {
+        sidebar();
+        if (!state.key) return keyView();
+        const { kind, id } = where();
+        if (kind === "s") return sessionView(id).catch(failed("Session"));
+        if (kind === "w") return workspaceView(id).catch(failed("Workspace"));
+        if (kind === "new") return newSessionView(id || undefined);
+        if (kind === "neww") return newWorkspaceView();
+        if (kind === "key") return keyView();
+        return home();
       };
 
-      const create = async (input) => {
-        const harness = $("harness").value;
-        const s = await api("/sessions", {
-          agent: { harness, model: $("model").value || undefined, effort: $("effort").value || undefined },
-          account: $("account").value,
-          workspace: $("workspace").value || undefined,
-          input,
-        });
-        $("workspace").value = s.workspace;
-        open(s.id);
-      };
-
-      $("new").onclick = () => create().catch((e) => line(String(e), "err"));
-      $("stop").onclick = () => sid && api(`/sessions/${sid}/interrupt`, {}).catch((e) => line(String(e), "err"));
-      $("text").onkeydown = (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
-          $("form").requestSubmit();
-        }
-      };
-      $("form").onsubmit = async (e) => {
-        e.preventDefault();
-        const text = $("text").value.trim();
-        if (!text) return;
-        $("text").value = "";
+      const boot = async () => {
+        if (!state.key) return;
         try {
-          if (sid) await api(`/sessions/${sid}/messages`, { text });
-          else await create(text);
-        } catch (err) {
-          line(String(err), "err");
+          const [, accounts] = await Promise.all([refresh(), api("/accounts")]);
+          state.accounts = accounts;
+        } catch (e) {
+          if (e.message.includes("unauthorized")) {
+            state.key = "";
+            localStorage.removeItem("olo");
+          }
         }
       };
 
-      accounts();
-      if (sid) open(sid);
+      $("keybtn").onclick = () => go("key");
+      $("neww").onclick = () => go("neww");
+      $("news").onclick = () => go(`new:${focused() ?? ""}`);
+      addEventListener("hashchange", route);
+      setInterval(() => document.visibilityState === "visible" && refresh().catch(() => {}), 5000);
+      boot().then(route);
     </script>
   </body>
 </html>

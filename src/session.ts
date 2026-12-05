@@ -168,9 +168,25 @@ export class Session extends DurableObject<Env> {
 
   info() {
     const { id, workspace, agent, account, status } = this.config;
-    const running = this.h?.running ?? false;
+    const running = this.kv.get("h:turn") !== undefined;
     const connected = this.conn !== undefined;
-    return { id, workspace, agent, account, status, running, connected, version: this.env.VERSION.id };
+    const first = this.sql
+      .exec<{ text: string }>("select json_extract(data, '$.text') as text from events where type = 'message' limit 1")
+      .toArray();
+    const { t } = this.sql.exec<{ t: number }>("select max(t) as t from events").one();
+    const title = first[0]?.text ?? null;
+    return {
+      id,
+      workspace,
+      agent,
+      account,
+      status,
+      running,
+      connected,
+      title,
+      updated: t,
+      version: this.env.VERSION.id,
+    };
   }
 
   async warm() {

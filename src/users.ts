@@ -2,6 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 
 import { sha256 } from "./util.ts";
 
+export type Indexed = "workspace" | "session";
+
 interface KeyInfo {
   id: string;
   name: string | null;
@@ -28,6 +30,18 @@ export class User extends DurableObject<Env> {
     const names = [...new Set([...(this.kv.get<string[]>("accounts") ?? []), ...(add === undefined ? [] : [add])])];
     this.kv.put("accounts", names.toSorted());
     return names.toSorted();
+  }
+
+  index(kind: Indexed, id: string, on = true) {
+    if (on) this.kv.put(`${kind}:${id}`, Date.now());
+    else this.kv.delete(`${kind}:${id}`);
+  }
+
+  indexed(kind: Indexed) {
+    const items = [...this.kv.list<number>({ prefix: `${kind}:` })];
+    return items
+      .map(([k, created]) => ({ id: k.slice(kind.length + 1), created }))
+      .toSorted((a, b) => b.created - a.created);
   }
 
   list() {
