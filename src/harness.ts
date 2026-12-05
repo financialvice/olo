@@ -1,6 +1,6 @@
 import { Schema } from "effect";
 
-import type { Agent, Decision, Event, HookCall, HookOn, McpServer, McpServers, Msg, Tokens } from "./api.ts";
+import type { Agent, Decision, Event, HookCall, HookOn, McpServer, McpServers, Model, Msg, Tokens } from "./api.ts";
 import type { Wire } from "./wire.ts";
 
 export interface Io {
@@ -9,6 +9,7 @@ export interface Io {
   get: (key: string) => string | undefined;
   set: (key: string, value?: string) => void;
   hookCommand: (index: number) => string;
+  models: (models: Model[]) => void;
 }
 
 export interface Hooks {

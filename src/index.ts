@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Schema } from "effect";
 
 import { AgentPatch, Cred, Exec, Msg, NewKey, NewSession, NewWorkspace, Restart } from "./api.ts";
-import type { Kind } from "./api.ts";
+import type { HarnessName, Kind, Model } from "./api.ts";
 import { refresh } from "./codex.ts";
 import ui from "./ui.html";
 import { quote, scoped, sha256, write } from "./util.ts";
@@ -60,16 +60,22 @@ const workspaces = async (req: Request, ctx: ExecutionContext, user: string, url
   return r.code ? json({ error: r.out }, 404) : new Response(r.out);
 };
 
+const createSession = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
+  const b = body.session(await req.text());
+  const sid = crypto.randomUUID();
+  const acct = await ctx.exports.Account.getByName(scoped(user, b.account)).info();
+  if (acct.harness !== null && acct.harness !== b.agent.harness) {
+    return json({ error: `account ${b.account} is for ${acct.harness}` }, 400);
+  }
+  const created = b.workspace === undefined ? await createWorkspace(ctx, user) : undefined;
+  const workspace = b.workspace ?? created?.id ?? "";
+  const s = ctx.exports.Session.getByName(scoped(user, sid));
+  return json(await s.create(sid, { ...b, workspace, origin: url.origin, user }), 201);
+};
+
 const sessions = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
   const [, id, sub = ""] = url.pathname.split("/").filter(Boolean);
-  if (id === undefined) {
-    const b = body.session(await req.text());
-    const sid = crypto.randomUUID();
-    const created = b.workspace === undefined ? await createWorkspace(ctx, user) : undefined;
-    const workspace = b.workspace ?? created?.id ?? "";
-    const s = ctx.exports.Session.getByName(scoped(user, sid));
-    return json(await s.create(sid, { ...b, workspace, origin: url.origin, user }), 201);
-  }
+  if (id === undefined) return await createSession(req, ctx, user, url);
   const s = ctx.exports.Session.getByName(scoped(user, id));
   const q = url.searchParams;
   const route = `${req.method} ${sub}`;
@@ -96,11 +102,12 @@ const keys = async (req: Request, ctx: ExecutionContext, user: string, id?: stri
 
 const accounts = async (req: Request, ctx: ExecutionContext, user: string, id?: string) => {
   const u = ctx.exports.User.getByName(user);
-  if (id === undefined) return json(await u.accounts());
-  const a = ctx.exports.Account.getByName(scoped(user, id));
-  if (req.method !== "PUT") return json(await a.info());
+  const info = async (name: string) => ({ name, ...(await ctx.exports.Account.getByName(scoped(user, name)).info()) });
+  const names = await u.accounts();
+  if (id === undefined) return json(await Promise.all(names.map(info)));
+  if (req.method !== "PUT") return json(await info(id));
   await u.accounts(id);
-  return json(await a.put(body.cred(await req.text())));
+  return json(await ctx.exports.Account.getByName(scoped(user, id)).put(body.cred(await req.text()), user, id));
 };
 
 const authenticate = async (req: Request, ctx: ExecutionContext) => {
@@ -147,20 +154,46 @@ export default {
 export class Account extends DurableObject<Env> {
   kv = this.ctx.storage.kv;
 
-  put(a: Cred) {
+  get account() {
+    const a = this.kv.get<Cred>("account");
+    if (!a) throw new Error("account not found");
+    return a;
+  }
+
+  put(a: Cred, user: string, name: string) {
     this.kv.put("account", a);
+    this.kv.delete("models");
+    if (a.harness !== undefined) this.ctx.waitUntil(this.probe(user, name, a.harness));
     return this.info();
   }
 
   info() {
-    const a = this.kv.get<Cred>("account");
-    if (!a) return { error: "no account" };
-    return { env: Object.keys(a.env ?? {}), files: Object.keys(a.files ?? {}), refresh: a.refresh ?? null };
+    const a = this.account;
+    const models = this.kv.get<Model[]>("models") ?? [];
+    return { harness: a.harness ?? null, models, env: Object.keys(a.env ?? {}), files: Object.keys(a.files ?? {}) };
+  }
+
+  models(models: Model[]) {
+    this.kv.put("models", models);
+  }
+
+  async probe(user: string, account: string, harness: HarnessName) {
+    const id = crypto.randomUUID();
+    const sid = crypto.randomUUID();
+    const w = this.ctx.exports.Workspace.getByName(scoped(user, id));
+    const s = this.ctx.exports.Session.getByName(scoped(user, sid));
+    await w.init(id, scoped(user, id), "container");
+    try {
+      await s.create(sid, { agent: { harness }, account, workspace: id, origin: "", user });
+      await s.events(0, ["agent.ready", "session.error"], 55_000);
+    } finally {
+      await s.end();
+      await w.destroy();
+    }
   }
 
   async credential() {
-    const a = this.kv.get<Cred>("account");
-    if (!a) throw new Error("no account");
+    const a = this.account;
     if (a.refresh !== "codex") return a;
     const r = await refresh(a);
     if (r.stored !== a) this.kv.put("account", r.stored);

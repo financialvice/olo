@@ -15,7 +15,20 @@ const Out = Schema.Struct({
       request_id: Schema.String,
       subtype: Schema.optional(Schema.String),
       error: Schema.optional(Schema.String),
-      response: Schema.optional(Schema.Struct({ mcpServers: Schema.optional(Schema.Array(McpStatus)) })),
+      response: Schema.optional(
+        Schema.Struct({
+          mcpServers: Schema.optional(Schema.Array(McpStatus)),
+          models: Schema.optional(
+            Schema.Array(
+              Schema.Struct({
+                value: Schema.String,
+                displayName: Schema.String,
+                supportedEffortLevels: Schema.optional(Schema.Array(Schema.String)),
+              })
+            )
+          ),
+        })
+      ),
     })
   ),
   result: Schema.optional(Schema.String),
@@ -96,7 +109,11 @@ export class Claude extends Harness<Out> {
 
   async start(fresh: boolean) {
     const t = Date.now();
-    if (fresh) await this.control({ subtype: "initialize" });
+    const init = fresh ? await this.control({ subtype: "initialize" }) : undefined;
+    const models = (init?.models ?? []).filter((m) => m.value !== "default");
+    if (models.length > 0) {
+      this.io.models(models.map((m) => ({ id: m.value, name: m.displayName, efforts: m.supportedEffortLevels ?? [] })));
+    }
     if (fresh && this.agent.mcp) await this.servers(this.agent.mcp);
     this.io.emit({
       type: "agent.ready",

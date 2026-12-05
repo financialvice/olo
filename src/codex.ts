@@ -69,6 +69,16 @@ const Out = Schema.Struct({
     Schema.Struct({
       thread: Schema.optional(Schema.Struct({ id: Schema.String, turns: Schema.optional(Schema.Array(Turn)) })),
       model: Schema.optional(Schema.NullOr(Schema.String)),
+      data: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            model: Schema.String,
+            displayName: Schema.String,
+            hidden: Schema.Boolean,
+            supportedReasoningEfforts: Schema.Array(Schema.Struct({ reasoningEffort: Schema.String })),
+          })
+        )
+      ),
     })
   ),
   params: Schema.optional(
@@ -132,6 +142,15 @@ export class Codex extends Harness<Out> {
     });
     if (init.error !== undefined) throw new Error(`initialize: ${JSON.stringify(init.error)}`);
     await this.io.write({ method: "initialized" });
+    const list = await this.rpc("model/list", {});
+    const visible = (list.result?.data ?? []).filter((m) => !m.hidden);
+    this.io.models(
+      visible.map((m) => ({
+        id: m.model,
+        name: m.displayName,
+        efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+      }))
+    );
     const threadId = this.io.get("id");
     const { model, system, hooks } = this.agent;
     const config = hooks === undefined ? undefined : { bypass_hook_trust: true, hooks: this.nativeHooks(HOOK_EVENTS) };

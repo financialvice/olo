@@ -39,8 +39,10 @@ const Live = {
   effort: Schema.optional(Schema.String),
   mcp: Schema.optional(McpServers),
 };
+export const HarnessName = Schema.Literals(["claude", "codex", "agy"]);
+export type HarnessName = typeof HarnessName.Type;
 export const Agent = Schema.Struct({
-  harness: Schema.Literals(["claude", "codex", "agy"]),
+  harness: HarnessName,
   ...Live,
   system: Schema.optional(Schema.String),
   hooks: Schema.optional(Schema.Array(Hook)),
@@ -57,6 +59,7 @@ export const Msg = Schema.Struct({
 export type Msg = typeof Msg.Type;
 
 export const Cred = Schema.Struct({
+  harness: Schema.optional(HarnessName),
   env: Schema.optional(Strings),
   files: Schema.optional(Strings),
   refresh: Schema.optional(Schema.Literal("codex")),
@@ -76,6 +79,12 @@ export type NewSession = typeof NewSession.Type;
 export const NewKey = Schema.Struct({ name: Schema.optional(Schema.String) });
 export const Exec = Schema.Struct({ cmd: Schema.String });
 export const Restart = Schema.Struct({ account: Schema.optional(Schema.String) });
+
+export interface Model {
+  id: string;
+  name: string;
+  efforts: readonly string[];
+}
 
 export interface Tokens {
   input: number;

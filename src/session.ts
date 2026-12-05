@@ -78,6 +78,10 @@ export class Session extends DurableObject<Env> {
       if (key === "turn" && value !== undefined) this.beat();
     },
     hookCommand: (index) => this.hookCommand(index),
+    models: (models) => {
+      const { user, account } = this.config;
+      this.ctx.waitUntil(this.ctx.exports.Account.getByName(scoped(user, account)).models(models));
+    },
   };
 
   constructor(ctx: DurableObjectState, env: Env) {
