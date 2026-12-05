@@ -14,6 +14,7 @@ export default defineConfig({
     name: "exp-olo-lint",
     entrypoint,
     compatibilityDate: "2026-12-04",
+    compatibilityFlags: ["nodejs_als"],
     env: { OLO_TOKEN: bindings.secret(), VERSION: bindings.versionMetadata() },
     exports: {
       Workspace: exports.durableObject({ storage: "sqlite", container: workspace }),

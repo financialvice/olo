@@ -9,5 +9,5 @@
     "allowImportingTsExtensions": true,
     "types": []
   },
-  "include": ["src", "cloudflare.config.ts", ".cloudflare/types"]
+  "include": ["src", "cloudflare.config.ts", ".cloudflare/types", "node_modules/@types/node/async_hooks.d.ts"]
 }

@@ -1,13 +1,16 @@
 import { Schema } from "effect";
 
-import type { Agent, McpServers, Msg } from "./api.ts";
+import type { Agent, McpServers } from "./api.ts";
 import { Count, HOOK_EVENTS, Harness, McpStatus, mapMcp, same } from "./harness.ts";
+import type { Send } from "./harness.ts";
 import type { Wire } from "./wire.ts";
 
 const Out = Schema.Struct({
   type: Schema.String,
   subtype: Schema.optional(Schema.String),
   session_id: Schema.optional(Schema.String),
+  uuid: Schema.optional(Schema.String),
+  isReplay: Schema.optional(Schema.Boolean),
   request_id: Schema.optional(Schema.String),
   request: Schema.optional(Schema.Struct({ subtype: Schema.String })),
   response: Schema.optional(
@@ -69,6 +72,7 @@ export class Claude extends Harness<Out> {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--replay-user-messages",
         "--permission-mode",
         "bypassPermissions",
         ...opt("--model", model),
@@ -110,7 +114,8 @@ export class Claude extends Harness<Out> {
 
   async start(fresh: boolean) {
     const t = Date.now();
-    const init = fresh ? await this.control({ subtype: "initialize" }) : undefined;
+    if (!fresh) return;
+    const init = await this.control({ subtype: "initialize" });
     const all = init?.models ?? [];
     const fallback = all.find((m) => m.value === "default")?.resolvedModel;
     const models = all.filter((m) => m.value !== "default");
@@ -124,7 +129,7 @@ export class Claude extends Harness<Out> {
         }))
       );
     }
-    if (fresh && this.agent.mcp) await this.servers(this.agent.mcp);
+    if (this.agent.mcp) await this.servers(this.agent.mcp);
     this.io.emit({
       type: "agent.ready",
       runtime: "claude-code",
@@ -144,9 +149,9 @@ export class Claude extends Harness<Out> {
     if (!same(next.mcp, servers)) await this.servers(next.mcp);
   }
 
-  async send(m: Msg) {
+  async send(m: Send) {
     const message = { role: "user", content: m.text };
-    await this.io.write({ type: "user", message, parent_tool_use_id: null, priority: m.priority });
+    await this.io.write({ type: "user", message, parent_tool_use_id: null, priority: m.priority, uuid: m.key });
     this.begin();
   }
 
@@ -157,6 +162,7 @@ export class Claude extends Harness<Out> {
   async line(raw: Schema.Json) {
     const m = decode(raw);
     if (m.type.startsWith("control_")) return await this.onControl(m);
+    if (m.isReplay === true) return this.io.ack(m.uuid);
     if (m.type === "system" && m.subtype === "init" && m.session_id !== undefined) {
       this.io.set("id", m.session_id);
       return this.begin();

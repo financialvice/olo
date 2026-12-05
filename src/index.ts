@@ -73,7 +73,10 @@ const workspaces = async (req: Request, ctx: ExecutionContext, user: string, url
   }
   if (!sub) return json(await w.info());
   if (sub === "pause") return json(await w.pause());
-  if (sub === "exec") return json(await w.run(body.exec(await req.text()).cmd));
+  if (sub === "exec") {
+    const { cmd, id: run } = body.exec(await req.text());
+    return json(await w.run(cmd, undefined, run));
+  }
   if (sub !== "files") return missing();
   const path = rest.join("/");
   if (req.method === "PUT") return json(await w.run(write(path), await req.text()));

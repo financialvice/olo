@@ -4,7 +4,7 @@ import { Schema } from "effect";
 import script from "../agent/dist/agent.txt";
 import type { Kind } from "./api.ts";
 import { retry, write } from "./util.ts";
-import { FromAgent } from "./wire.ts";
+import { FromAgent, VERSION } from "./wire.ts";
 import type { ToAgent } from "./wire.ts";
 
 type Snapshot = Awaited<ReturnType<Container["snapshotContainer"]>>;
@@ -34,7 +34,7 @@ const parse = Schema.decodeUnknownSync(Schema.fromJsonString(FromAgent));
 export class Workspace extends DurableObject<Env> {
   kv = this.ctx.storage.kv;
   snapping: Promise<Snapshot> | undefined;
-  replies = new Map<string, (r: Reply) => void>();
+  replies = new Map<string, PromiseWithResolvers<Reply>>();
   bridges = new Map<string, WebSocket>();
   watchdog: ReturnType<typeof setInterval> | undefined;
 
@@ -124,9 +124,9 @@ export class Workspace extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
   }
 
-  async serve(key: string, cmd: string[], opts: Spawn, port?: number) {
+  async serve(key: string, cmd: string[], opts: Spawn, port?: number, token?: string) {
     await this.up();
-    const r = await this.request({ t: "serve", id: crypto.randomUUID(), key, port, cmd, ...opts });
+    const r = await this.request({ t: "serve", id: crypto.randomUUID(), key, port, token, cmd, ...opts });
     if (r.code !== 0) throw new Error(`serve: ${r.out}`);
     return r.out === "started";
   }
@@ -135,9 +135,13 @@ export class Workspace extends DurableObject<Env> {
     this.send({ t: "kill", id: key });
   }
 
-  async run(cmd: string, stdin?: string) {
+  trim(key: string, upTo: number) {
+    this.send({ t: "trim", id: key, upTo });
+  }
+
+  async run(cmd: string, stdin?: string, id: string = crypto.randomUUID()) {
     await this.up();
-    return await this.request({ t: "run", id: crypto.randomUUID(), cmd, stdin });
+    return await this.request({ t: "run", id, cmd, stdin });
   }
 
   async files(base: string, files: Record<string, string>) {
@@ -213,14 +217,9 @@ export class Workspace extends DurableObject<Env> {
 
   override async fetch(req: Request) {
     const { pathname, searchParams } = new URL(req.url);
-    const [kind = "", target = ""] = pathname.split("/").filter(Boolean);
-    const id = crypto.randomUUID();
-    if (kind === "port") {
-      const authorization = req.headers.get("authorization") ?? "";
-      return await this.bridge({ t: "open", id, port: Number(target), authorization });
-    }
+    const [kind = "", key = ""] = pathname.split("/").filter(Boolean);
     const from = Number(searchParams.get("from"));
-    if (kind === "proc") return await this.bridge({ t: "attach", id, key: target, from });
+    if (kind === "proc") return await this.bridge({ t: "attach", id: crypto.randomUUID(), key, from });
     if (this.kv.get("id") === undefined) return Response.json({ error: "not found" }, { status: 404 });
     if (pathname.endsWith("/agent.js")) return new Response(script, { headers: { "content-type": "text/javascript" } });
     for (const ws of this.ctx.getWebSockets()) ws.close(4000, "replaced");
@@ -230,7 +229,7 @@ export class Workspace extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  async bridge(m: Extract<ToAgent, { t: "open" | "attach" }>) {
+  async bridge(m: Extract<ToAgent, { t: "attach" }>) {
     await this.up();
     const { id } = m;
     const { 0: client, 1: server } = new WebSocketPair();
@@ -258,11 +257,13 @@ export class Workspace extends DurableObject<Env> {
   }
 
   async request(m: ToAgent) {
-    const { promise, resolve } = Promise.withResolvers<Reply>();
-    this.replies.set(m.id, resolve);
+    const pending = this.replies.get(m.id);
+    if (pending) return await pending.promise;
+    const w = Promise.withResolvers<Reply>();
+    this.replies.set(m.id, w);
     this.need(m);
     this.watch();
-    return await promise;
+    return await w.promise;
   }
 
   watch() {
@@ -274,11 +275,12 @@ export class Workspace extends DurableObject<Env> {
     }, 1000);
   }
 
-  webSocketMessage(_ws: WebSocket, raw: string | ArrayBuffer) {
+  webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     const m = parse(raw instanceof ArrayBuffer ? new TextDecoder().decode(raw) : raw);
+    if (m.t === "hello" && m.v !== VERSION) return ws.close(4000, "agent outdated");
     if (m.t === "hello") return this.hello(m.cwd, m.home);
     if (m.t === "reply") {
-      this.replies.get(m.id)?.({ code: m.code, out: m.out });
+      this.replies.get(m.id)?.resolve({ code: m.code, out: m.out });
       this.replies.delete(m.id);
       return;
     }
@@ -296,7 +298,7 @@ export class Workspace extends DurableObject<Env> {
   drop() {
     for (const b of this.bridges.values()) b.close(1012, OFFLINE);
     this.bridges.clear();
-    for (const resolve of this.replies.values()) resolve({ code: -1, out: OFFLINE });
+    for (const w of this.replies.values()) w.resolve({ code: -1, out: OFFLINE });
     this.replies.clear();
   }
 

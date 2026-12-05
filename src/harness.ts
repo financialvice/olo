@@ -10,7 +10,10 @@ export interface Io {
   set: (key: string, value?: string) => void;
   hookCommand: (index: number) => string;
   models: (models: Model[]) => void;
+  ack: (key?: string | null) => void;
 }
+
+export type Send = Msg & { readonly key: string };
 
 export interface Hooks {
   call: (on: HookOn, native: Schema.Json) => HookCall | null;
@@ -97,6 +100,7 @@ export abstract class Harness<M> {
   readonly pending = new Map<Id, (m: M) => void>();
   protected readonly jsonrpc: string | undefined = "2.0";
   readonly socket: boolean = false;
+  readonly dedupes: boolean = true;
   next = Date.now();
   running = false;
   stopped = false;
@@ -114,7 +118,7 @@ export abstract class Harness<M> {
   abstract cmd(l: Launch): Spec;
   abstract start(fresh: boolean): Promise<void>;
   abstract apply(next: Agent): Promise<void>;
-  abstract send(m: Msg): Promise<void>;
+  abstract send(m: Send): Promise<void>;
   abstract interrupt(): Promise<void>;
   abstract line(raw: Schema.Json): Promise<void> | void;
 
@@ -135,8 +139,7 @@ export abstract class Harness<M> {
     this.io.emit({ type: "mcp.status", server: name, status, error: error ?? null });
   }
 
-  async post(method: string, params: Wire, reply: (m: M) => void) {
-    const id = this.next++;
+  async post(method: string, params: Wire, reply: (m: M) => void, id: Id = this.next++) {
     this.pending.set(id, reply);
     await this.io.write({ jsonrpc: this.jsonrpc, id, method, params });
   }

@@ -1,8 +1,8 @@
 import { Schema } from "effect";
 
-import type { Agent, McpServers, Msg } from "./api.ts";
+import type { Agent, McpServers } from "./api.ts";
 import { Count, HOOK_EVENTS, Harness, Id, Usage, same } from "./harness.ts";
-import type { Hooks } from "./harness.ts";
+import type { Hooks, Send } from "./harness.ts";
 import { retry } from "./util.ts";
 import type { Wire } from "./wire.ts";
 
@@ -64,7 +64,8 @@ const mcp = (servers?: McpServers) =>
 export class Agy extends Harness<Out> {
   fresh = true;
   inflight = 0;
-  queue: Msg[] = [];
+  queue: Send[] = [];
+  override readonly dedupes: boolean = false;
   usage: Record<string, number> = {};
 
   override cmd() {
@@ -163,7 +164,7 @@ export class Agy extends Harness<Out> {
     if (!same(next.mcp, this.agent.mcp)) await this.open(next.mcp);
   }
 
-  async send(m: Msg) {
+  async send(m: Send) {
     if (this.inflight && m.priority === "later") {
       this.queue.push(m);
       return;
@@ -171,7 +172,7 @@ export class Agy extends Harness<Out> {
     if (this.inflight && m.priority === "now") await this.interrupt();
     if (!this.inflight) this.usage = {};
     const prompt = [{ type: "text", text: m.text }];
-    await this.post("session/prompt", { sessionId: this.io.get("id"), prompt }, (r) => this.done(r));
+    await this.post("session/prompt", { sessionId: this.io.get("id"), prompt }, (r) => this.done(r, m.key), m.key);
     this.inflight++;
     this.begin();
   }
@@ -180,9 +181,10 @@ export class Agy extends Harness<Out> {
     await this.io.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.io.get("id") } });
   }
 
-  done(m: Out) {
+  done(m: Out, key?: string) {
+    if (key !== undefined) this.io.ack(key);
     for (const [k, v] of Object.entries(m.result?.usage ?? {})) this.usage[k] = (this.usage[k] ?? 0) + v;
-    this.inflight--;
+    this.inflight = Math.max(0, this.inflight - 1);
     if (this.inflight > 0) return;
     const u = this.usage;
     this.complete({
@@ -200,9 +202,8 @@ export class Agy extends Harness<Out> {
 
   reply(id: Id, m: Out) {
     if (this.pending.has(id)) return this.resolve(id, m);
-    if (!this.running || this.inflight > 0 || (m.result?.stopReason === undefined && !m.error)) return;
-    this.inflight = 1;
-    this.done(m);
+    if (!this.running || (m.result?.stopReason === undefined && !m.error)) return;
+    this.done(m, String(id));
   }
 
   catalog(m: Out) {
