@@ -4,6 +4,7 @@ import { Schema } from "effect";
 import { AgentPatch, Cred, Exec, Msg, NewKey, NewSession, NewWorkspace, Restart } from "./api.ts";
 import type { Kind } from "./api.ts";
 import { refresh } from "./codex.ts";
+import ui from "./ui.html";
 import { quote, scoped, sha256, write } from "./util.ts";
 
 export { Session } from "./session.ts";
@@ -101,6 +102,7 @@ const authenticate = async (req: Request, ctx: ExecutionContext) => {
 const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
   const url = new URL(req.url);
   const [root, id] = url.pathname.split("/").filter(Boolean);
+  if (root === undefined) return new Response(ui, { headers: { "content-type": "text/html; charset=utf-8" } });
   if (root === "connect") return new Response(install(url.origin), { headers: { "content-type": "text/x-sh" } });
   if (root === "hooks" && id !== undefined && req.method === "POST") {
     const q = url.searchParams;

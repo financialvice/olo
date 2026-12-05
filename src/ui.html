@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>olo</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        font:
+          13px/1.5 ui-monospace,
+          Menlo,
+          monospace;
+        background: #fafafa;
+        color: #222;
+      }
+      header,
+      form {
+        display: flex;
+        gap: 6px;
+        padding: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      header {
+        border-bottom: 1px solid #e5e5e5;
+      }
+      form {
+        border-top: 1px solid #e5e5e5;
+      }
+      input,
+      select,
+      button,
+      textarea {
+        font: inherit;
+        padding: 4px 8px;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        background: #fff;
+        color: inherit;
+      }
+      button {
+        cursor: pointer;
+      }
+      button:hover {
+        background: #f0f0f0;
+      }
+      textarea {
+        flex: 1;
+        resize: none;
+      }
+      #log {
+        flex: 1;
+        overflow: auto;
+        padding: 12px 16px;
+      }
+      .e {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .dim {
+        color: #aaa;
+      }
+      .you {
+        margin-top: 14px;
+        font-weight: 600;
+      }
+      .reply {
+        margin: 6px 0;
+        padding: 8px 10px;
+        background: #fff;
+        border: 1px solid #e5e5e5;
+        border-radius: 6px;
+      }
+      .err {
+        color: #a00;
+      }
+      #status {
+        margin-left: auto;
+        color: #888;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <input id="key" type="password" placeholder="olo key" size="10" />
+      <select id="harness">
+        <option>claude</option>
+        <option>codex</option>
+        <option>agy</option>
+      </select>
+      <input id="account" placeholder="account (= harness)" size="16" />
+      <input id="workspace" placeholder="workspace (new)" size="16" />
+      <button id="new">new session</button>
+      <span id="status"></span>
+    </header>
+    <div id="log"></div>
+    <form id="form">
+      <textarea id="text" rows="2" placeholder="message (enter to send)"></textarea>
+      <button>send</button>
+      <button type="button" id="stop">stop</button>
+    </form>
+    <script type="module">
+      const $ = (id) => document.getElementById(id);
+      const log = $("log");
+      let sid = location.hash.slice(1);
+      let after = 0;
+      let loop = 0;
+
+      $("key").value = localStorage.getItem("olo") ?? "";
+      $("key").onchange = () => localStorage.setItem("olo", $("key").value);
+
+      const api = async (path, body) => {
+        const r = await fetch(path, {
+          method: body ? "POST" : "GET",
+          headers: { authorization: `Bearer ${$("key").value}`, "content-type": "application/json" },
+          body: body && JSON.stringify(body),
+        });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error ?? r.status);
+        return j;
+      };
+
+      const line = (text, cls = "") => {
+        const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+        const d = document.createElement("div");
+        d.className = `e ${cls}`;
+        d.textContent = text;
+        log.append(d);
+        if (stick) log.scrollTop = log.scrollHeight;
+      };
+
+      const status = (s) => ($("status").textContent = sid ? `${sid.slice(0, 8)} · ${s}` : s);
+
+      const render = ({ type, data: d }) => {
+        if (type === "message") return line(d.text, "you");
+        if (type === "turn.started") return status("working");
+        if (type === "session.idle") return status("idle");
+        if (type === "turn.completed") {
+          line(d.error ?? d.result ?? "", d.error ? "reply err" : "reply");
+          const cost = d.cost_usd ? ` · $${d.cost_usd.toFixed(4)}` : "";
+          return line(`${(d.duration_ms / 1000).toFixed(1)}s${cost}`, "dim");
+        }
+        if (type === "session.error") return line(d.message, "err");
+        const body = type === "agent.output" ? d.message : d;
+        line(`${type} ${JSON.stringify(body).slice(0, 180)}`, "dim");
+      };
+
+      const poll = async (id, n) => {
+        while (n === loop) {
+          try {
+            const r = await api(`/sessions/${id}/events?after=${after}&wait=25`);
+            if (n !== loop) return;
+            r.events.forEach(render);
+            after = r.next;
+          } catch (e) {
+            line(String(e), "err");
+            await new Promise((ok) => setTimeout(ok, 3000));
+          }
+        }
+      };
+
+      const open = (id) => {
+        sid = id;
+        location.hash = id;
+        after = 0;
+        log.textContent = "";
+        status("…");
+        poll(id, ++loop);
+      };
+
+      const create = async (input) => {
+        const harness = $("harness").value;
+        const s = await api("/sessions", {
+          agent: { harness },
+          account: $("account").value || harness,
+          workspace: $("workspace").value || undefined,
+          input,
+        });
+        $("workspace").value = s.workspace;
+        open(s.id);
+      };
+
+      $("new").onclick = () => create().catch((e) => line(String(e), "err"));
+      $("stop").onclick = () => sid && api(`/sessions/${sid}/interrupt`, {}).catch((e) => line(String(e), "err"));
+      $("text").onkeydown = (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          $("form").requestSubmit();
+        }
+      };
+      $("form").onsubmit = async (e) => {
+        e.preventDefault();
+        const text = $("text").value.trim();
+        if (!text) return;
+        $("text").value = "";
+        try {
+          if (sid) await api(`/sessions/${sid}/messages`, { text });
+          else await create(text);
+        } catch (err) {
+          line(String(err), "err");
+        }
+      };
+
+      if (sid) open(sid);
+    </script>
+  </body>
+</html>
