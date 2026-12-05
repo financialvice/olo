@@ -24,6 +24,12 @@ export class User extends DurableObject<Env> {
     return { id: info.id, name: info.name, key };
   }
 
+  accounts(add?: string) {
+    const names = [...new Set([...(this.kv.get<string[]>("accounts") ?? []), ...(add === undefined ? [] : [add])])];
+    this.kv.put("accounts", names.toSorted());
+    return names.toSorted();
+  }
+
   list() {
     return this.keys.map((k) => ({ id: k.id, name: k.name, created: k.created }));
   }

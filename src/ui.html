@@ -95,7 +95,7 @@
         <option>codex</option>
         <option>agy</option>
       </select>
-      <input id="account" placeholder="account (= harness)" size="16" />
+      <select id="account"></select>
       <input id="workspace" placeholder="workspace (new)" size="16" />
       <button id="new">new session</button>
       <span id="status"></span>
@@ -114,7 +114,21 @@
       let loop = 0;
 
       $("key").value = localStorage.getItem("olo") ?? "";
-      $("key").onchange = () => localStorage.setItem("olo", $("key").value);
+      const pick = () => {
+        const h = $("harness").value;
+        const names = [...$("account").options].map((o) => o.value);
+        $("account").value = names.includes(h) ? h : (names.find((n) => n.startsWith(h)) ?? names[0] ?? "");
+      };
+      const accounts = async () => {
+        const names = await api("/accounts").catch(() => []);
+        $("account").replaceChildren(...names.map((n) => new Option(n)));
+        pick();
+      };
+      $("key").onchange = () => {
+        localStorage.setItem("olo", $("key").value);
+        accounts();
+      };
+      $("harness").onchange = pick;
 
       const api = async (path, body) => {
         const r = await fetch(path, {
@@ -179,7 +193,7 @@
         const harness = $("harness").value;
         const s = await api("/sessions", {
           agent: { harness },
-          account: $("account").value || harness,
+          account: $("account").value,
           workspace: $("workspace").value || undefined,
           input,
         });
@@ -208,6 +222,7 @@
         }
       };
 
+      accounts();
       if (sid) open(sid);
     </script>
   </body>

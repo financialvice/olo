@@ -94,6 +94,15 @@ const keys = async (req: Request, ctx: ExecutionContext, user: string, id?: stri
   return json(await u.list());
 };
 
+const accounts = async (req: Request, ctx: ExecutionContext, user: string, id?: string) => {
+  const u = ctx.exports.User.getByName(user);
+  if (id === undefined) return json(await u.accounts());
+  const a = ctx.exports.Account.getByName(scoped(user, id));
+  if (req.method !== "PUT") return json(await a.info());
+  await u.accounts(id);
+  return json(await a.put(body.cred(await req.text())));
+};
+
 const authenticate = async (req: Request, ctx: ExecutionContext) => {
   const key = req.headers.get("authorization")?.replace(/^Bearer /u, "") ?? "";
   return key ? await ctx.exports.Key.getByName(await sha256(key)).user() : null;
@@ -117,10 +126,7 @@ const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
   const user = await authenticate(req, ctx);
   if (user === null) return json({ error: "unauthorized" }, 401);
   if (root === "keys") return await keys(req, ctx, user, id);
-  if (root === "accounts" && id !== undefined) {
-    const a = ctx.exports.Account.getByName(scoped(user, id));
-    return json(req.method === "PUT" ? await a.put(body.cred(await req.text())) : await a.info());
-  }
+  if (root === "accounts") return await accounts(req, ctx, user, id);
   if (root === "workspaces") return await workspaces(req, ctx, user, url);
   if (root === "sessions") return await sessions(req, ctx, user, url);
   return missing();
