@@ -73,6 +73,7 @@ export const NewSession = Schema.Struct({
   input: Schema.optional(Schema.String),
 });
 export type NewSession = typeof NewSession.Type;
+export const NewKey = Schema.Struct({ name: Schema.optional(Schema.String) });
 export const Exec = Schema.Struct({ cmd: Schema.String });
 export const Restart = Schema.Struct({ account: Schema.optional(Schema.String) });
 

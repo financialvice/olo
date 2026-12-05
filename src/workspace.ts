@@ -1,9 +1,9 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { Schema } from "effect";
 
-import agent from "../agent/dist/agent.txt";
+import script from "../agent/dist/agent.txt";
 import type { Kind } from "./api.ts";
-import { retry, sha256, write } from "./util.ts";
+import { retry, write } from "./util.ts";
 import { FromAgent } from "./wire.ts";
 import type { ToAgent } from "./wire.ts";
 
@@ -67,20 +67,20 @@ export class Workspace extends DurableObject<Env> {
     return this.kv.get<string[]>("sessions") ?? [];
   }
 
-  async init(id: string, kind: Kind, snapshot?: Snapshot) {
+  init(id: string, name: string, kind: Kind, snapshot?: Snapshot) {
     this.kv.put("id", id);
+    this.kv.put("name", name);
     this.kv.put("kind", kind);
     if (snapshot) this.kv.put("snapshot", snapshot);
-    return { id, kind, from: snapshot?.id ?? null, token: kind === "remote" ? await this.mint() : null };
+    return { id, kind, from: snapshot?.id ?? null };
   }
 
-  async mint() {
-    const token = `${this.kv.get<string>("id")}_${crypto.randomUUID().replaceAll("-", "")}`;
-    this.kv.put("token", await sha256(token));
-    return token;
+  exists() {
+    if (this.kv.get("id") === undefined) throw new Error("workspace not found");
   }
 
   info() {
+    this.exists();
     const connected = this.socket !== undefined;
     const running = this.container ? this.box.running : connected;
     const paused = this.container && !running && this.kv.get("snapshot") !== undefined;
@@ -97,6 +97,7 @@ export class Workspace extends DurableObject<Env> {
   }
 
   async up(session?: string) {
+    this.exists();
     if (session !== undefined) this.kv.put("sessions", [...new Set([...this.sessions, session])]);
     if (this.container) {
       this.kv.put("active", Date.now());
@@ -116,19 +117,12 @@ export class Workspace extends DurableObject<Env> {
   async boot() {
     const c = this.box;
     const snapshot = this.kv.get<Snapshot>("snapshot");
-    const base = `${AGENT_HOST}/workspaces/${this.kv.get<string>("id")}`;
-    const fetchAgent = `curl -fsS -H "authorization: Bearer $2" "http://$1/agent.js" -o /tmp/agent.js`;
-    const entrypoint = [
-      "sh",
-      "-c",
-      `${fetchAgent} && exec bun /tmp/agent.js "ws://$1/connect" "$2" /`,
-      "sh",
-      base,
-      await this.mint(),
-    ];
+    const agent = `curl -fsS http://${AGENT_HOST}/agent.js -o /tmp/agent.js && exec bun /tmp/agent.js`;
+    const entrypoint = ["sh", "-c", `${agent} ws://${AGENT_HOST}/connect "" /`];
     this.kv.delete("dirs");
     this.kv.delete("stopped");
-    await c.interceptOutboundHttp(AGENT_HOST, this.ctx.exports.default);
+    const workspace = this.kv.get<string>("name") ?? "";
+    await c.interceptOutboundHttp(AGENT_HOST, this.ctx.exports.Intercept({ props: { workspace } }));
     const from = snapshot ? { containerSnapshot: snapshot } : { image: c.images.base };
     c.start({ ...from, entrypoint, instance: "standard-2", enableInternet: true, labels: { exp: "olo" } });
     await c.setInactivityTimeout(IDLE_MS * 2);
@@ -241,10 +235,8 @@ export class Workspace extends DurableObject<Env> {
     const { pathname } = new URL(req.url);
     const authorization = req.headers.get("authorization") ?? "";
     if (pathname.startsWith("/port/")) return await this.port(Number(pathname.split("/")[2]), authorization);
-    if ((await sha256(authorization.replace(/^Bearer /u, ""))) !== this.kv.get<string>("token")) {
-      return Response.json({ error: "unauthorized" }, { status: 401 });
-    }
-    if (pathname.endsWith("/agent.js")) return new Response(agent, { headers: { "content-type": "text/javascript" } });
+    if (this.kv.get("id") === undefined) return Response.json({ error: "not found" }, { status: 404 });
+    if (pathname.endsWith("/agent.js")) return new Response(script, { headers: { "content-type": "text/javascript" } });
     for (const ws of this.ctx.getWebSockets()) ws.close(4000, "replaced");
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -351,5 +343,11 @@ export class Workspace extends DurableObject<Env> {
     this.kv.put("offline", Date.now());
     this.ctx.waitUntil(this.notify("disconnected"));
     this.ctx.waitUntil(this.arm());
+  }
+}
+
+export class Intercept extends WorkerEntrypoint<Env, { workspace: string }> {
+  override async fetch(req: Request) {
+    return await this.ctx.exports.Workspace.getByName(this.ctx.props.workspace).fetch(req);
   }
 }

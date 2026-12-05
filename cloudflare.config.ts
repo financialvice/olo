@@ -19,6 +19,8 @@ export default defineConfig({
       Workspace: exports.durableObject({ storage: "sqlite", container: workspace }),
       Session: exports.durableObject({ storage: "sqlite" }),
       Account: exports.durableObject({ storage: "sqlite" }),
+      User: exports.durableObject({ storage: "sqlite" }),
+      Key: exports.durableObject({ storage: "sqlite" }),
     },
   },
   containers: [workspace],

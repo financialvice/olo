@@ -15,6 +15,7 @@ export const retry = async <T>(
   }
 };
 
+export const scoped = (user: string, id: string) => `${user}:${id}`;
 export const quote = (s: string) => `'${s.replaceAll("'", String.raw`'\''`)}'`;
 export const write = (path: string) => `mkdir -p "$(dirname ${quote(path)})" && cat > ${quote(path)}`;
 export const sha256 = async (s: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s))).toHex();

@@ -7,7 +7,7 @@ import type { Agent, AgentPatch, Event, Hook, HookCall, HookOn, Msg, NewSession 
 import { Claude } from "./claude.ts";
 import { Codex } from "./codex.ts";
 import type { Io, Spec } from "./harness.ts";
-import { retry, sha256 } from "./util.ts";
+import { retry, scoped, sha256 } from "./util.ts";
 import { LOST } from "./workspace.ts";
 import type { Notice } from "./workspace.ts";
 
@@ -29,6 +29,7 @@ interface Config {
   account: string;
   status: "active" | "ended";
   origin: string;
+  user: string;
   secret: string;
 }
 
@@ -100,7 +101,7 @@ export class Session extends DurableObject<Env> {
 
   get config() {
     const c = this.kv.get<Config>("config");
-    if (!c) throw new Error("no session");
+    if (!c) throw new Error("session not found");
     return c;
   }
 
@@ -109,7 +110,8 @@ export class Session extends DurableObject<Env> {
   }
 
   get workspace() {
-    return this.ctx.exports.Workspace.getByName(this.config.workspace);
+    const { user, workspace } = this.config;
+    return this.ctx.exports.Workspace.getByName(scoped(user, workspace));
   }
 
   get token() {
@@ -139,16 +141,16 @@ export class Session extends DurableObject<Env> {
   }
 
   hookCommand(index: number) {
-    const { id, origin, secret, agent } = this.config;
-    const url = `${origin}/sessions/${id}/hook?h=${index}&t=${secret}`;
+    const { id, origin, secret, agent, user } = this.config;
+    const url = `${origin}/hooks/${scoped(user, id)}?h=${index}&t=${secret}`;
     const seconds = agent.hooks?.[index]?.timeout ?? 30;
     return `curl -sS --max-time ${seconds} -H 'content-type: application/json' --data-binary @- '${url}'`;
   }
 
-  async create(id: string, b: NewSession & { workspace: string; origin: string }) {
-    const { workspace, agent, account, origin } = b;
+  async create(id: string, b: NewSession & { workspace: string; origin: string; user: string }) {
+    const { workspace, agent, account, origin, user } = b;
     const secret = crypto.randomUUID();
-    this.kv.put("config", { id, workspace, agent, account, status: "active", origin, secret } satisfies Config);
+    this.kv.put("config", { id, workspace, agent, account, status: "active", origin, secret, user } satisfies Config);
     this.append({ type: "session.created", id, workspace, agent });
     await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
     this.ctx.waitUntil(b.input === undefined ? this.warm() : this.send({ text: b.input }));
@@ -187,11 +189,11 @@ export class Session extends DurableObject<Env> {
   }
 
   async spawn() {
-    const { id, account } = this.config;
-    const cred = await this.ctx.exports.Account.getByName(account).credential();
+    const { id, account, user } = this.config;
+    const cred = await this.ctx.exports.Account.getByName(scoped(user, account)).credential();
     const ws = this.workspace;
     const t = Date.now();
-    const dirs = await ws.up(id);
+    const dirs = await ws.up(scoped(user, id));
     this.append({ type: "workspace.ready", ms: Date.now() - t });
     const gen = this.gen + 1;
     this.kv.put("gen", gen);

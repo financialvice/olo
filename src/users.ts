@@ -1,0 +1,53 @@
+import { DurableObject } from "cloudflare:workers";
+
+import { sha256 } from "./util.ts";
+
+interface KeyInfo {
+  id: string;
+  name: string | null;
+  created: number;
+  hash: string;
+}
+
+export class User extends DurableObject<Env> {
+  kv = this.ctx.storage.kv;
+
+  get keys() {
+    return this.kv.get<KeyInfo[]>("keys") ?? [];
+  }
+
+  async mint(user: string, name?: string) {
+    const key = `olo_${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
+    const info = { id: crypto.randomUUID(), name: name ?? null, created: Date.now(), hash: await sha256(key) };
+    await this.ctx.exports.Key.getByName(info.hash).bind(user);
+    this.kv.put("keys", [...this.keys, info]);
+    return { id: info.id, name: info.name, key };
+  }
+
+  list() {
+    return this.keys.map((k) => ({ id: k.id, name: k.name, created: k.created }));
+  }
+
+  async revoke(id: string) {
+    const k = this.keys.find((x) => x.id === id);
+    if (k) await this.ctx.exports.Key.getByName(k.hash).bind(null);
+    this.kv.put(
+      "keys",
+      this.keys.filter((x) => x.id !== id)
+    );
+    return { ok: k !== undefined };
+  }
+}
+
+export class Key extends DurableObject<Env> {
+  kv = this.ctx.storage.kv;
+
+  bind(user: string | null) {
+    if (user === null) this.kv.delete("user");
+    else this.kv.put("user", user);
+  }
+
+  user() {
+    return this.kv.get<string>("user") ?? null;
+  }
+}
