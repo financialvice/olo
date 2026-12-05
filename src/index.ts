@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Option, Schema } from "effect";
 
-import { Agent, Msg, harnesses } from "./harness.ts";
+import { Agent, Msg, harnesses, retry } from "./harness.ts";
 import type { AnyHarness, Event, Io } from "./harness.ts";
 
 const Strings = Schema.Record(Schema.String, Schema.String);
@@ -223,16 +223,14 @@ export class Workspace extends DurableObject<Env> {
     c.start({ ...from, instance: "standard-2", enableInternet: true, labels: { exp: "olo" } });
     await c.setInactivityTimeout(WORKSPACE_IDLE_MS * 2);
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
-    for (let i = 0; ; i++) {
-      try {
+    await retry(
+      async () => {
         const p = await c.exec(["true"]);
         await p.exitCode;
-        return;
-      } catch (error) {
-        if (i > 600) throw error;
-        await scheduler.wait(50);
-      }
-    }
+      },
+      600,
+      50
+    );
   }
 
   async exec(cmd: string[], opts: { env: Record<string, string>; cwd: string }) {
@@ -255,7 +253,10 @@ export class Workspace extends DurableObject<Env> {
   }
 
   async files(base: string, files: Record<string, string>) {
-    for (const [path, content] of Object.entries(files)) await this.run(write(`${base}/${path}`), content);
+    await this.up();
+    await Promise.all(
+      Object.entries(files).map(async ([path, content]) => await this.sh(write(`${base}/${path}`), content))
+    );
   }
 
   async snapshot() {
@@ -302,7 +303,7 @@ export class Workspace extends DurableObject<Env> {
 export class Session extends DurableObject<Env> {
   sql = this.ctx.storage.sql;
   kv = this.ctx.storage.kv;
-  waiters = new Set<() => void>();
+  waiters = new Set<(type: string) => void>();
   h: AnyHarness | undefined;
   pipe: WritableStreamDefaultWriter | undefined;
   connecting: Promise<void> | undefined;
@@ -328,7 +329,7 @@ export class Session extends DurableObject<Env> {
     const { type, ...data } = e;
     this.sql.exec("insert into events (t, type, data) values (?, ?, ?)", Date.now(), type, JSON.stringify(data));
     if (type === "session.idle") this.kv.put("idleAt", Date.now());
-    for (const w of this.waiters) w();
+    for (const w of this.waiters) w(type);
   }
 
   harness() {
@@ -454,15 +455,19 @@ export class Session extends DurableObject<Env> {
         .length > 0;
     if (dup) return;
     this.append({ type: "message", ...m });
-    for (let i = 0; i < 2; i++) {
-      try {
-        await this.connect();
-        await this.harness().send(m);
-        return;
-      } catch (error) {
-        await this.close();
-        if (i) this.append({ type: "session.error", message: String(error) });
-      }
+    try {
+      await retry(
+        async (attempt) => {
+          if (attempt > 0) await this.close();
+          await this.connect();
+          await this.harness().send(m);
+        },
+        2,
+        0
+      );
+    } catch (error) {
+      await this.close();
+      this.append({ type: "session.error", message: String(error) });
     }
   }
 
@@ -491,18 +496,18 @@ export class Session extends DurableObject<Env> {
         .toArray()
         .filter((e) => match(e.type))
         .map((e) => ({ ...e, data: parseStored(e.data) }));
-    let events = read();
-    const deadline = Date.now() + wait;
-    while (events.length === 0 && Date.now() < deadline) {
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          this.waiters.delete(done);
-          resolve();
-        };
-        this.waiters.add(done);
-        setTimeout(done, deadline - Date.now());
-      });
-      events = read();
+    const events = read();
+    if (events.length === 0 && wait > 0) {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      const wake = (type: string) => {
+        if (match(type)) resolve(true);
+      };
+      const timer = setTimeout(() => resolve(false), wait);
+      this.waiters.add(wake);
+      await promise;
+      this.waiters.delete(wake);
+      clearTimeout(timer);
+      events.push(...read());
     }
     const last = this.sql.exec<{ seq: number | null }>("select max(seq) as seq from events").one().seq ?? after;
     return { events, next: events.at(-1)?.seq ?? Math.max(after, last) };
@@ -520,7 +525,7 @@ export class Session extends DurableObject<Env> {
   async alarm() {
     if (this.config.status === "ended") return;
     const idle = Date.now() - (this.kv.get<number>("idleAt") ?? Date.now()) > SESSION_IDLE_MS;
-    if (this.pipe && !this.h?.running && idle) await this.close();
+    if (this.pipe !== undefined && this.h?.running !== true && idle) await this.close();
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
   }
 }

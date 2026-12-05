@@ -68,6 +68,21 @@ interface Done {
   tokens?: Tokens;
 }
 
+export const retry = async <T>(
+  fn: (attempt: number) => Promise<T>,
+  times: number,
+  delayMs: number,
+  attempt = 0
+): Promise<T> => {
+  try {
+    return await fn(attempt);
+  } catch (error) {
+    if (attempt + 1 >= times) throw error;
+    await scheduler.wait(delayMs);
+    return await retry(fn, times, delayMs, attempt + 1);
+  }
+};
+
 type Id = number | string;
 type Usage = Readonly<Record<string, number>>;
 
@@ -138,7 +153,7 @@ abstract class Harness<M> {
     const error = this.stopped ? "interrupted" : (d.error ?? null);
     this.io.emit({
       type: "turn.completed",
-      result: error ? null : (d.result ?? this.text),
+      result: error === null ? (d.result ?? this.text) : null,
       error,
       duration_ms: d.duration_ms ?? Date.now() - this.started,
       ttft_ms: this.first ? this.first - this.started : null,
@@ -233,7 +248,7 @@ class Claude extends Harness<typeof ClaudeOut.Type> {
       const u = m.usage;
       return this.complete({
         result: m.result,
-        error: m.is_error ? (m.result ?? m.subtype) : null,
+        error: m.is_error === true ? (m.result ?? m.subtype) : null,
         duration_ms: m.duration_ms,
         cost_usd: m.total_cost_usd,
         tokens: {
@@ -294,7 +309,7 @@ class Codex extends Harness<typeof CodexOut.Type> {
   base: Usage = {};
   total: Usage = {};
 
-  cmd(home: string) {
+  override cmd(home: string) {
     return {
       cmd: ["codex", ...CODEX_CONFIG.flatMap((v) => ["-c", v]), "app-server"],
       env: { CODEX_HOME: `${home}/.codex` },
@@ -351,7 +366,7 @@ class Codex extends Harness<typeof CodexOut.Type> {
   line(raw: Schema.Json) {
     const m = decodeCodex(raw);
     if (m.id !== undefined && m.method === undefined) return this.resolve(m.id, m);
-    if (m.method?.endsWith("Delta") || m.method?.endsWith("/delta")) return;
+    if (/(?:Delta|\/delta)$/u.test(m.method ?? "")) return;
     const { turn, item, tokenUsage } = m.params ?? {};
     if (m.method === "turn/started" && turn) {
       this.turn = turn.id;
@@ -403,6 +418,11 @@ const AgyOut = Schema.Struct({
 type AgyOut = typeof AgyOut.Type;
 const decodeAgy = Schema.decodeUnknownSync(AgyOut);
 const decodeChunk = Schema.decodeUnknownSync(Schema.Struct({ text: Schema.optional(Schema.String) }));
+const agyError = (m: AgyOut) => {
+  if (m.error) return m.error.message ?? JSON.stringify(m.error);
+  const stop = m.result?.stopReason;
+  return stop === "end_turn" ? null : stop;
+};
 const QUIET = new Set(["agent_thought_chunk", "usage_update", "available_commands_update"]);
 
 class Agy extends Harness<AgyOut> {
@@ -410,16 +430,20 @@ class Agy extends Harness<AgyOut> {
   queue: Msg[] = [];
   usage: Record<string, number> = {};
 
-  cmd() {
+  override cmd() {
     return { cmd: ["agy", "acp", "--dangerously-skip-permissions"], env: {} };
   }
 
   async call(method: string, params: Wire) {
-    for (let i = 0; ; i++) {
-      const r = await this.rpc(method, params);
-      if (r.error?.code !== -32_000 || i > 40) return r;
-      await scheduler.wait(100);
-    }
+    return await retry(
+      async () => {
+        const r = await this.rpc(method, params);
+        if (r.error?.code === -32_000) throw new Error(`${method}: ${r.error.message ?? "authentication required"}`);
+        return r;
+      },
+      40,
+      100
+    );
   }
 
   async start() {
@@ -473,7 +497,7 @@ class Agy extends Harness<AgyOut> {
     if (this.inflight > 0) return;
     const u = this.usage;
     this.complete({
-      error: this.error(m),
+      error: agyError(m),
       tokens: {
         input: u.inputTokens ?? 0,
         output: (u.outputTokens ?? 0) + (u.thoughtTokens ?? 0),
@@ -483,12 +507,6 @@ class Agy extends Harness<AgyOut> {
     });
     const next = this.queue.shift();
     if (next) void this.send({ ...next, priority: "next" });
-  }
-
-  error(m: AgyOut) {
-    if (m.error) return m.error.message ?? JSON.stringify(m.error);
-    const stop = m.result?.stopReason;
-    return stop === "end_turn" ? null : stop;
   }
 
   async line(raw: Schema.Json) {
