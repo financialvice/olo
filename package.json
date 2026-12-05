@@ -5,13 +5,14 @@
   "scripts": {
     "format": "oxfmt && oxlint --fix",
     "lint": "oxfmt --check && oxlint --deny-warnings",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p . && tsc -p workspace"
   },
   "dependencies": {
     "effect": "4.2.0"
   },
   "devDependencies": {
     "@interfere/landmines": "0.4.0",
+    "@types/bun": "1.4.5",
     "cf": "1.0.0-rc.7",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",
