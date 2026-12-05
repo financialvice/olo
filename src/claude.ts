@@ -152,7 +152,6 @@ export class Claude extends Harness<Out> {
   async send(m: Send) {
     const message = { role: "user", content: m.text };
     await this.io.write({ type: "user", message, parent_tool_use_id: null, priority: m.priority, uuid: m.key });
-    this.begin();
   }
 
   async interrupt() {

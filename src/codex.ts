@@ -161,7 +161,9 @@ export class Codex extends Harness<Out> {
         : resumed;
     if (!r.result?.thread) throw new Error(`thread: ${JSON.stringify(r.error ?? null)}`);
     this.io.set("id", r.result.thread.id);
-    for (const item of (r.result.thread.turns ?? []).flatMap((u) => u.items ?? [])) this.io.ack(item.clientId);
+    const turns = r.result.thread.turns ?? [];
+    for (const item of turns.flatMap((u) => u.items ?? [])) this.io.ack(item.clientId);
+    this.reconcile(turns);
     if (this.agent.mcp !== undefined && !this.running) await this.servers(this.agent.mcp);
     this.io.emit({
       type: "agent.ready",
@@ -171,6 +173,18 @@ export class Codex extends Harness<Out> {
       startup_ms: Date.now() - t,
       resumed: r === resumed,
     });
+  }
+
+  override recover() {
+    if (this.io.get("turn") !== undefined) this.adopt();
+  }
+
+  reconcile(turns: readonly Turn[]) {
+    const id = this.io.get("turn");
+    if (id === undefined) return;
+    const last = turns.find((u) => u.id === id);
+    this.text = last?.items?.findLast((i) => i.type === "agentMessage")?.text ?? "";
+    this.finish(last === undefined || last.status === "inProgress" ? { status: "harness restarted" } : last);
   }
 
   async handshake() {
