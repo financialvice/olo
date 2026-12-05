@@ -72,7 +72,7 @@ const sessions = async (req: Request, ctx: ExecutionContext, id: string | undefi
 const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
   const url = new URL(req.url);
   const [root, id, sub = "", ...rest] = url.pathname.split("/").filter(Boolean);
-  if (root === "workspaces" && id !== undefined && sub === "connect") {
+  if (root === "workspaces" && id !== undefined && (sub === "connect" || sub === "agent.js")) {
     return await ctx.exports.Workspace.getByName(id).fetch(req);
   }
   if (root === "sessions" && id !== undefined && sub === "hook" && req.method === "POST") {

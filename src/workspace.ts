@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Schema } from "effect";
 
+import agent from "../agent/dist/agent.txt";
 import type { Kind } from "./api.ts";
 import { retry, sha256, write } from "./util.ts";
 import { FromAgent } from "./wire.ts";
@@ -115,8 +116,16 @@ export class Workspace extends DurableObject<Env> {
   async boot() {
     const c = this.box;
     const snapshot = this.kv.get<Snapshot>("snapshot");
-    const url = `ws://${AGENT_HOST}/workspaces/${this.kv.get<string>("id")}/connect`;
-    const entrypoint = ["bun", "/olo/agent.js", url, await this.mint(), "/"];
+    const base = `${AGENT_HOST}/workspaces/${this.kv.get<string>("id")}`;
+    const fetchAgent = `curl -fsS -H "authorization: Bearer $2" "http://$1/agent.js" -o /tmp/agent.js`;
+    const entrypoint = [
+      "sh",
+      "-c",
+      `${fetchAgent} && exec bun /tmp/agent.js "ws://$1/connect" "$2" /`,
+      "sh",
+      base,
+      await this.mint(),
+    ];
     this.kv.delete("dirs");
     this.kv.delete("stopped");
     await c.interceptOutboundHttp(AGENT_HOST, this.ctx.exports.default);
@@ -235,6 +244,7 @@ export class Workspace extends DurableObject<Env> {
     if ((await sha256(authorization.replace(/^Bearer /u, ""))) !== this.kv.get<string>("token")) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
+    if (pathname.endsWith("/agent.js")) return new Response(agent, { headers: { "content-type": "text/javascript" } });
     for (const ws of this.ctx.getWebSockets()) ws.close(4000, "replaced");
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
