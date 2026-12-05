@@ -75,6 +75,8 @@ const Out = Schema.Struct({
             model: Schema.String,
             displayName: Schema.String,
             hidden: Schema.Boolean,
+            isDefault: Schema.Boolean,
+            defaultReasoningEffort: Schema.String,
             supportedReasoningEfforts: Schema.Array(Schema.Struct({ reasoningEffort: Schema.String })),
           })
         )
@@ -149,6 +151,8 @@ export class Codex extends Harness<Out> {
         id: m.model,
         name: m.displayName,
         efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+        default: m.isDefault,
+        effort: m.defaultReasoningEffort,
       }))
     );
     const threadId = this.io.get("id");

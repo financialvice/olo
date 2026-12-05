@@ -22,6 +22,7 @@ const Out = Schema.Struct({
             Schema.Array(
               Schema.Struct({
                 value: Schema.String,
+                resolvedModel: Schema.optional(Schema.String),
                 displayName: Schema.String,
                 supportedEffortLevels: Schema.optional(Schema.Array(Schema.String)),
               })
@@ -110,9 +111,18 @@ export class Claude extends Harness<Out> {
   async start(fresh: boolean) {
     const t = Date.now();
     const init = fresh ? await this.control({ subtype: "initialize" }) : undefined;
-    const models = (init?.models ?? []).filter((m) => m.value !== "default");
+    const all = init?.models ?? [];
+    const fallback = all.find((m) => m.value === "default")?.resolvedModel;
+    const models = all.filter((m) => m.value !== "default");
     if (models.length > 0) {
-      this.io.models(models.map((m) => ({ id: m.value, name: m.displayName, efforts: m.supportedEffortLevels ?? [] })));
+      this.io.models(
+        models.map((m) => ({
+          id: m.value,
+          name: m.displayName,
+          efforts: m.supportedEffortLevels ?? [],
+          default: m.resolvedModel === fallback,
+        }))
+      );
     }
     if (fresh && this.agent.mcp) await this.servers(this.agent.mcp);
     this.io.emit({

@@ -84,6 +84,8 @@ export interface Model {
   id: string;
   name: string;
   efforts: readonly string[];
+  default?: boolean;
+  effort?: string;
 }
 
 export interface Tokens {

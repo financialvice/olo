@@ -10,6 +10,7 @@ const HOOKS = { ...HOOK_EVENTS, start: "PreInvocation", prompt: "PreInvocation" 
 const QUIET = new Set(["agent_thought_chunk", "usage_update", "available_commands_update"]);
 const Option = Schema.Struct({
   id: Schema.String,
+  currentValue: Schema.optional(Schema.String),
   options: Schema.optional(Schema.Array(Schema.Struct({ value: Schema.String, name: Schema.optional(Schema.String) }))),
 });
 const Out = Schema.Struct({
@@ -28,13 +29,7 @@ const Out = Schema.Struct({
   params: Schema.optional(
     Schema.Struct({
       options: Schema.optional(Schema.Array(Schema.Struct({ optionId: Schema.String }))),
-      update: Schema.optional(
-        Schema.Struct({
-          sessionUpdate: Schema.String,
-          content: Schema.optional(Schema.Json),
-          configOptions: Schema.optional(Schema.Array(Option)),
-        })
-      ),
+      update: Schema.optional(Schema.Struct({ sessionUpdate: Schema.String, content: Schema.optional(Schema.Json) })),
     })
   ),
 });
@@ -145,7 +140,7 @@ export class Agy extends Harness<Out> {
     });
     const resumed = this.io.get("id") !== undefined;
     const r = await this.open(this.agent.mcp);
-    this.catalog(r);
+    if (!resumed) this.catalog(r);
     const sessionId = this.io.get("id") ?? r.result?.sessionId;
     if (sessionId === undefined) throw new Error("session: no id");
     this.io.set("id", sessionId);
@@ -211,10 +206,18 @@ export class Agy extends Harness<Out> {
   }
 
   catalog(m: Out) {
-    const options = m.params?.update?.configOptions ?? m.result?.configOptions ?? [];
-    const values = (id: string) => options.find((o) => o.id === id)?.options ?? [];
-    const efforts = values("thought_level").map((o) => o.value);
-    const models = values("model").map((o) => ({ id: o.value, name: o.name ?? o.value, efforts }));
+    const options = m.result?.configOptions ?? [];
+    const pick = (id: string) => options.find((o) => o.id === id);
+    const efforts = (pick("thought_level")?.options ?? []).map((o) => o.value);
+    const effort = pick("thought_level")?.currentValue;
+    const current = pick("model")?.currentValue;
+    const models = (pick("model")?.options ?? []).map((o) => ({
+      id: o.value,
+      name: o.name ?? o.value,
+      efforts,
+      default: o.value === current,
+      effort,
+    }));
     if (models.length > 0) this.io.models(models);
   }
 
@@ -226,7 +229,6 @@ export class Agy extends Harness<Out> {
       return await this.io.write({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "selected", optionId } } });
     }
     const kind = m.params?.update?.sessionUpdate;
-    this.catalog(m);
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "tool_call") this.markFirst();
     if (kind === "agent_message_chunk") this.text += decodeChunk(m.params?.update?.content).text ?? "";
     else if (kind === undefined || !QUIET.has(kind)) this.io.emit({ type: "agent.output", message: raw });
