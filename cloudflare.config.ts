@@ -1,0 +1,20 @@
+import { bindings, defineConfig, defineContainer, exports } from "cf/config";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+const workspace = defineContainer({ name: "exp-olo-next-workspace", schedulingPolicy: "durable-object", images: { base: { dockerfile: "./image/Dockerfile", buildContext: "./image" } } });
+
+export default defineConfig({
+  accountId: "184fe0b2eaa6ede8e6747e3bbb3eeeb4",
+  worker: {
+    name: "exp-olo-next",
+    entrypoint,
+    compatibilityDate: "2026-12-04",
+    env: { OLO_TOKEN: bindings.secret(), VERSION: bindings.versionMetadata() },
+    exports: {
+      Workspace: exports.durableObject({ storage: "sqlite", container: workspace }),
+      Session: exports.durableObject({ storage: "sqlite" }),
+      Account: exports.durableObject({ storage: "sqlite" }),
+    },
+  },
+  containers: [workspace],
+});
