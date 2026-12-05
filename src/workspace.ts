@@ -75,7 +75,7 @@ export class Workspace extends DurableObject<Env> {
   }
 
   async mint() {
-    const token = `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
+    const token = `${this.kv.get<string>("id")}_${crypto.randomUUID().replaceAll("-", "")}`;
     this.kv.put("token", await sha256(token));
     return token;
   }
