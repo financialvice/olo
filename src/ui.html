@@ -343,6 +343,14 @@
         flex: 1;
         overflow: auto;
         white-space: nowrap;
+        user-select: all;
+      }
+      .secret {
+        filter: blur(4px);
+        transition: filter 0.15s;
+      }
+      .cmd:hover .secret {
+        filter: none;
       }
       @media (max-width: 720px) {
         body {
@@ -503,8 +511,11 @@
         input.focus();
       };
 
-      const connectCmd = (id, key) =>
-        `export OLO_KEY=${key}; curl -fsSL ${location.origin}/connect | OLO_WORKSPACE=${id} sh`;
+      const connectCmd = (id) => [
+        `curl -fsSL ${location.origin}/connect | OLO_KEY=`,
+        h("span", { class: "secret" }, state.key),
+        ` OLO_WORKSPACE=${id} sh`,
+      ];
 
       const workspaceView = async (id) => {
         const w = state.workspaces.find((x) => x.id === id) ?? (await api(`/workspaces/${id}`));
@@ -552,12 +563,12 @@
                   h(
                     "div",
                     { class: "cmd" },
-                    h("code", {}, connectCmd(id, "olo_••••")),
+                    h("code", {}, connectCmd(id)),
                     h(
                       "button",
                       {
                         onclick: (e) => {
-                          navigator.clipboard.writeText(connectCmd(id, state.key));
+                          navigator.clipboard.writeText(e.target.previousSibling.textContent);
                           e.target.textContent = "Copied";
                         },
                       },
