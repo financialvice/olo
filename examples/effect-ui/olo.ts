@@ -76,23 +76,23 @@ export const Output = Schema.Struct({
   ),
 });
 
-export const stored = () => ({ api: localStorage.getItem("olo.api") ?? "", key: localStorage.getItem("olo") ?? "" });
+export const signedOut = "Signed out.";
 const Failure = Schema.fromJsonString(Schema.Struct({ error: Schema.String }));
 
 const send = <S extends Schema.Codec<unknown, unknown>>(schema: S, method: string, path: string, body?: Schema.Json) =>
   Effect.gen(function* run() {
-    const { api, key } = stored();
     const res = yield* Effect.tryPromise({
       try: async () => {
-        const r = await fetch(api + path, {
+        const r = await fetch(path, {
           method,
-          headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+          headers: { "content-type": "application/json" },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
         return { ok: r.ok, status: r.status, text: await r.text() };
       },
       catch: String,
     });
+    if (res.status === 401) return yield* Effect.fail(signedOut);
     if (!res.ok) {
       const error = Schema.decodeUnknownOption(Failure)(res.text).pipe(Option.map((f) => f.error));
       return yield* Effect.fail(Option.getOrElse(error, () => `${method} ${path}: ${res.status}`));
@@ -121,28 +121,39 @@ export class Accounts extends Query.Service<Accounts>()("olo/Accounts", {
   static readonly layer = this.toLayer(() => send(Schema.Array(Account), "GET", "/accounts"));
 }
 
+export const Key = Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String), created: Schema.Number });
+
+export class Keys extends Query.Service<Keys>()("olo/Keys", {
+  success: Schema.Array(Key),
+  error: Schema.String,
+  staleTime: 0,
+}) {
+  static readonly layer = this.toLayer(() => send(Schema.Array(Key), "GET", "/keys"));
+}
+
+export class Mint extends Command.Service<Mint>()("olo/Mint", {
+  args: { name: Schema.String },
+  success: Schema.String,
+  error: Schema.String,
+  invalidates: () => [Keys],
+}) {
+  static readonly layer = this.toLayer(({ name }) =>
+    send(Schema.Struct({ key: Schema.String }), "POST", "/keys", name === "" ? {} : { name }).pipe(
+      Effect.map((r) => r.key)
+    )
+  );
+}
+
 const Created = Schema.Struct({ id: str });
 
 export class Call extends Command.Service<Call>()("olo/Call", {
   args: { method: Schema.String, path: Schema.String, body: json },
   success: Schema.String,
   error: Schema.String,
-  invalidates: () => [Workspaces, Sessions],
+  invalidates: () => [Workspaces, Sessions, Keys],
 }) {
   static readonly layer = this.toLayer(({ method, path, body }) =>
     send(Created, method, path, body).pipe(Effect.map((r) => r.id ?? ""))
-  );
-}
-
-export class Save extends Command.Service<Save>()("olo/Save", {
-  args: { api: Schema.String, key: Schema.String },
-  invalidates: () => [Workspaces, Sessions, Accounts],
-}) {
-  static readonly layer = this.toLayer(({ api, key }) =>
-    Effect.sync(() => {
-      localStorage.setItem("olo.api", api);
-      localStorage.setItem("olo", key);
-    })
   );
 }
 
@@ -156,6 +167,10 @@ const Page = Schema.Struct({ events: Schema.Array(Event), next: Schema.Number })
 
 const step = (batch: ReadonlyArray<Event>, next: number) =>
   [batch, next] satisfies readonly [ReadonlyArray<Event>, number];
+
+export const Reload = Command.make("olo/Reload", {}, () =>
+  Effect.sync(() => location.reload()).pipe(Effect.as(Component.noop))
+);
 
 export const follow = (id: string) =>
   Stream.unfold(0, (after) =>

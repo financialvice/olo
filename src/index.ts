@@ -1,5 +1,9 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
+import effectUi from "../examples/effect-ui/dist/index.html";
+import html from "../examples/html/index.html";
+import examples from "../examples/index.html";
 import { AgentPatch, Cred, Exec, Msg, NewKey, NewSession, NewWorkspace, Restart } from "./api.ts";
 import type { Kind } from "./api.ts";
 import type { Indexed } from "./users.ts";
@@ -22,6 +26,15 @@ const body = {
   restart: decode(Restart),
   key: decode(NewKey),
 };
+const TEAM = "https://clad-health.cloudflareaccess.com";
+const AUD = "17e4503d6b719e025e3f01a4befcb5f2c7ce6ad2615ccbe8b956f89951497fc4";
+const certs = createRemoteJWKSet(new URL(`${TEAM}/cdn-cgi/access/certs`));
+const Identity = Schema.decodeUnknownOption(Schema.Struct({ email: Schema.String }));
+const pages = new Map([
+  ["", examples],
+  ["html", html],
+  ["effect-ui", effectUi],
+]);
 const json = (data: Parameters<typeof Response.json>[0], status = 200) => Response.json(data, { status });
 const missing = () => json({ error: "not found" }, 404);
 const CORS = {
@@ -145,24 +158,30 @@ const accounts = async (req: Request, ctx: ExecutionContext, user: string, id?: 
   return json(await ctx.exports.Account.getByName(scoped(user, id)).put(body.cred(await req.text()), user, id));
 };
 
-const authenticate = async (req: Request, ctx: ExecutionContext) => {
-  const key = req.headers.get("authorization")?.replace(/^Bearer /u, "") ?? "";
-  return key ? await ctx.exports.Key.getByName(await sha256(key)).user() : null;
+const signedIn = async (req: Request) => {
+  const cookie = /(?:^|;\s*)CF_Authorization=(?<jwt>[^;]+)/u.exec(req.headers.get("cookie") ?? "")?.groups?.jwt;
+  const token = req.headers.get("cf-access-token") ?? cookie;
+  if (token === undefined) return null;
+  const { payload } = await jwtVerify(token, certs, { issuer: TEAM, audience: AUD }).catch(() => ({ payload: null }));
+  return Option.getOrNull(Option.map(Identity(payload), (p) => p.email.toLowerCase()));
 };
 
-const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
+const authenticate = async (req: Request, ctx: ExecutionContext) => {
+  const key = req.headers.get("authorization")?.replace(/^Bearer /u, "") ?? "";
+  return key ? await ctx.exports.Key.getByName(await sha256(key)).user() : await signedIn(req);
+};
+
+const route = async (req: Request, ctx: ExecutionContext) => {
   const url = new URL(req.url);
   const [root, id] = url.pathname.split("/").filter(Boolean);
+  if (root === undefined) return Response.redirect(`${url.origin}/examples`, 302);
+  const page = root === "examples" ? pages.get(id ?? "") : undefined;
+  if (page !== undefined) return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
   if (root === "connect") return new Response(install(url.origin), { headers: { "content-type": "text/x-sh" } });
   if (root === "hooks" && id !== undefined && req.method === "POST") {
     const q = url.searchParams;
     const out = await ctx.exports.Session.getByName(id).hook(Number(q.get("h")), q.get("t") ?? "", await req.text());
     return new Response(out, { headers: { "content-type": "application/json" } });
-  }
-  if (root === "users" && req.method === "POST") {
-    if (req.headers.get("authorization") !== `Bearer ${env.OLO_TOKEN}`) return json({ error: "unauthorized" }, 401);
-    const user = crypto.randomUUID();
-    return json({ user, ...(await ctx.exports.User.getByName(user).mint(user, "default")) }, 201);
   }
   const user = await authenticate(req, ctx);
   if (user === null) return json({ error: "unauthorized" }, 401);
@@ -173,9 +192,9 @@ const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
   return missing();
 };
 
-const handle = async (req: Request, env: Env, ctx: ExecutionContext) => {
+const handle = async (req: Request, ctx: ExecutionContext) => {
   try {
-    return await route(req, env, ctx);
+    return await route(req, ctx);
   } catch (error) {
     const message = String(error);
     if (Schema.isSchemaError(error)) return json({ error: message }, 400);
@@ -184,9 +203,9 @@ const handle = async (req: Request, env: Env, ctx: ExecutionContext) => {
 };
 
 export default {
-  async fetch(req: Request, env: Env, ctx: ExecutionContext) {
+  async fetch(req: Request, _env: Env, ctx: ExecutionContext) {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-    const r = await handle(req, env, ctx);
+    const r = await handle(req, ctx);
     if (r.webSocket) return r;
     const out = new Response(r.body, r);
     for (const [k, v] of Object.entries(CORS)) out.headers.set(k, v);

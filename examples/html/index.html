@@ -197,7 +197,7 @@
   <body>
     <aside>
       <div style="display: flex; justify-content: space-between">
-        <b>olo</b> <a href="#key" class="muted small">connect</a>
+        <b>olo</b> <a href="#keys" class="muted small">keys</a>
       </div>
       <h2>Workspaces <a href="#neww" class="small">+ new</a></h2>
       <ul id="workspaces"></ul>
@@ -234,8 +234,7 @@
         return { kind, id };
       };
       const state = {
-        key: localStorage.getItem("olo") ?? "",
-        base: localStorage.getItem("olo.api") ?? "",
+        connect: {},
         workspaces: [],
         sessions: [],
         accounts: [],
@@ -244,11 +243,12 @@
       };
 
       const api = async (path, body, method) => {
-        const r = await fetch(state.base + path, {
+        const r = await fetch(path, {
           method: method ?? (body ? "POST" : "GET"),
-          headers: { authorization: `Bearer ${state.key}`, "content-type": "application/json" },
+          headers: { "content-type": "application/json" },
           body: body && JSON.stringify(body),
         });
+        if (r.status === 401) signedOut();
         const j = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(j.error ?? `${r.status}`);
         return j;
@@ -311,7 +311,6 @@
       };
 
       const refresh = async () => {
-        if (!state.key) return;
         const [w, s] = await Promise.all([api("/workspaces"), api("/sessions")]);
         state.workspaces = w;
         state.sessions = s;
@@ -368,37 +367,65 @@
         return { model, effort, value, set };
       };
 
-      const keyView = () => {
-        const base = h("input", { placeholder: "https://olo.example.com", value: state.base, size: 40 });
-        const input = h("input", { type: "password", placeholder: "olo_…", value: state.key, size: 40 });
-        const save = async () => {
-          state.base = base.value.trim().replace(/\/+$/, "");
-          state.key = input.value.trim();
-          localStorage.setItem("olo.api", state.base);
-          localStorage.setItem("olo", state.key);
-          await boot();
-          location.hash = "";
-          route();
-        };
-        input.onkeydown = (e) => {
-          if (e.key === "Enter") save();
-        };
-        view(
-          [h("h1", {}, "Connect")],
-          [
-            h("p", {}, "olo API URL and key. Both stay in this browser."),
-            h("label", {}, "url ", base),
-            h("label", {}, "key ", input, " ", h("button", { onclick: save }, "Save")),
-          ]
+      const signedOut = () => {
+        state.loop += 1;
+        $("main").replaceChildren(
+          h(
+            "p",
+            { class: "col" },
+            "Signed out. ",
+            h("a", { href: "", onclick: () => location.reload() }, "Reload"),
+            " to sign in again."
+          )
         );
-        (state.base ? input : base).focus();
+        throw new Error("signed out");
       };
 
-      const connect = (id) => [
-        `curl -fsSL ${state.base}/connect | OLO_KEY=`,
-        h("span", { class: "secret" }, state.key),
-        ` OLO_WORKSPACE=${id} sh`,
-      ];
+      const keysView = async () => {
+        const keys = await api("/keys");
+        const name = h("input", { placeholder: "name, e.g. ci", size: 24 });
+        const fresh = h("p", {});
+        const mint = async () => {
+          const k = await api("/keys", { name: name.value.trim() || undefined }).catch(oops);
+          if (!k) return;
+          fresh.replaceChildren(
+            h("div", { class: "cmd" }, h("code", {}, k.key)),
+            h("span", { class: "muted small" }, "Copy it now; it won't be shown again.")
+          );
+          keysView().then(() => $("col").prepend(fresh));
+        };
+        const revoke = (k) => async () => {
+          if (!confirm(`Revoke ${k.name ?? k.id}?`)) return;
+          await api(`/keys/${k.id}`, undefined, "DELETE").catch(oops);
+          keysView();
+        };
+        view(
+          [h("h1", {}, "API keys")],
+          [
+            h("p", {}, "Keys let scripts and machines call the olo API. You don't need one in the browser."),
+            h("p", {}, name, " ", h("button", { onclick: mint }, "New key")),
+            h(
+              "table",
+              {},
+              keys.map((k) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", {}, k.name ?? "unnamed"),
+                  h("td", { class: "muted" }, ago(k.created)),
+                  h("td", {}, h("button", { onclick: revoke(k) }, "Revoke"))
+                )
+              )
+            ),
+          ]
+        );
+      };
+
+      const connect = async (id) => {
+        const k = await api("/keys", { name: `workspace ${short(id)}` });
+        state.connect[id] = k.key;
+        workspaceView(id);
+      };
 
       const workspaceView = async (id) => {
         const w = state.workspaces.find((x) => x.id === id) ?? (await api(`/workspaces/${id}`));
@@ -427,7 +454,14 @@
           },
           "Delete"
         );
-        const code = h("code", {}, connect(id));
+        const key = state.connect[id];
+        const code = h(
+          "code",
+          {},
+          `curl -fsSL ${location.origin}/connect | OLO_KEY=`,
+          h("span", { class: "secret" }, key ?? ""),
+          ` OLO_WORKSPACE=${id} sh`
+        );
         view(
           [h("h1", { class: "mono" }, `${wsDot(w)} ${id}`), w.kind !== "remote" && w.running ? pause : null, remove],
           [
@@ -444,9 +478,16 @@
               h("tr", {}, h("td", { class: "muted" }, "directory"), h("td", { class: "mono" }, w.cwd ?? "—")),
               h("tr", {}, h("td", { class: "muted" }, "sessions"), h("td", {}, String(sessions.length)))
             ),
-            w.kind === "remote" && !w.connected
+            w.kind === "remote" && !w.connected && !key
+              ? h("p", {}, h("button", { onclick: () => connect(id).catch(oops) }, "Create connect command"))
+              : null,
+            w.kind === "remote" && !w.connected && key
               ? [
-                  h("p", {}, "Run this on the machine you want to use (this page updates once it connects):"),
+                  h(
+                    "p",
+                    {},
+                    "Run this on the machine you want to use (this page updates once it connects). It includes a new API key, shown once:"
+                  ),
                   h(
                     "div",
                     { class: "cmd" },
@@ -752,27 +793,18 @@
 
       const route = () => {
         sidebar();
-        if (!state.key || !state.base) return keyView();
         const { kind, id } = where();
         if (kind === "s") return sessionView(id).catch(failed("Session"));
         if (kind === "w") return workspaceView(id).catch(failed("Workspace"));
         if (kind === "new") return newSessionView(id || undefined);
         if (kind === "neww") return newWorkspaceView();
-        if (kind === "key") return keyView();
+        if (kind === "keys") return keysView().catch(failed("API keys"));
         return home();
       };
 
       const boot = async () => {
-        if (!state.key) return;
-        try {
-          const [, accounts] = await Promise.all([refresh(), api("/accounts")]);
-          state.accounts = accounts;
-        } catch (e) {
-          if (e.message.includes("unauthorized")) {
-            state.key = "";
-            localStorage.removeItem("olo");
-          }
-        }
+        const [, accounts] = await Promise.all([refresh(), api("/accounts")]);
+        state.accounts = accounts;
       };
 
       addEventListener("hashchange", route);

@@ -4,12 +4,25 @@ import { Command, Component, Route, Router, Subscription, UiSchema } from "effec
 import type { View } from "effect/ui";
 import { BrowserHost, BrowserRouter, Html } from "effect/ui/html";
 
-import { Accounts, Call, Copy, Event, Output, Save, Sessions, Workspaces, follow, stored } from "./olo.ts";
+import {
+  Accounts,
+  Call,
+  Copy,
+  Event,
+  Keys,
+  Mint,
+  Output,
+  Reload,
+  Sessions,
+  Workspaces,
+  follow,
+  signedOut,
+} from "./olo.ts";
 import type { Account, Agent, Session, Workspace } from "./olo.ts";
 
 const AppRoute = Route.union({
   Home: Route.make("/"),
-  Key: Route.make("/key"),
+  Keys: Route.make("/keys"),
   NewSession: Route.make("/new", { search: { workspace: Schema.optional(Schema.String) } }),
   Workspace: Route.make("/w/:id", { params: { id: Schema.String } }),
   Session: Route.make("/s/:id", { params: { id: Schema.String } }),
@@ -53,6 +66,8 @@ const call = <A, B>(
   ok: (r: { readonly id: string }) => A,
   fail: (r: { readonly error: string }) => B
 ) => Call.make(req).pipe(Command.match({ onSuccess: (id) => ok({ id }), onFailure: (error) => fail({ error }) }));
+const mint = <A, B>(name: string, ok: (r: { readonly key: string }) => A, fail: (r: { readonly error: string }) => B) =>
+  Mint.make({ name }).pipe(Command.match({ onSuccess: (key) => ok({ key }), onFailure: (error) => fail({ error }) }));
 
 const resolve = (account: Account | undefined, cur: Partial<Agent>) => {
   const models = account?.models ?? [];
@@ -99,33 +114,43 @@ const WorkspaceMsg = UiSchema.TaggedEnum({
   Pause: {},
   Delete: {},
   Deleted: {},
+  Connect: {},
+  Connected: { key: Schema.String },
   Copy: {},
   Done: {},
   Failed: { error: Schema.String },
 });
+const connect = (id: string) =>
+  [`curl -fsSL ${location.origin}/connect | OLO_KEY=`, ` OLO_WORKSPACE=${id} sh`] as const;
 const WorkspacePage = Html.component({
   name: "WorkspacePage",
-  props: Schema.Struct({ id: Schema.String, api: Schema.String, key: Schema.String }),
-  model: Schema.NullOr(Schema.String),
+  props: Schema.Struct({ id: Schema.String }),
+  model: Schema.Struct({ key: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) }),
   message: WorkspaceMsg,
   queries: { workspaces: { query: Workspaces, ...always }, sessions: { query: Sessions, ...always } },
 }).make({
-  init: () => null,
+  init: () => ({ key: null, error: null }),
   update: ($, msg) => {
-    const { id, api, key } = $.props;
+    const { id } = $.props;
     const run = (method: string, path: string, ok: WorkspaceMsg) =>
-      $.set(null).run(call({ method, path: `/workspaces/${id}${path}` }, () => ok, WorkspaceMsg.Failed));
+      $.evolve({ error: null }).run(call({ method, path: `/workspaces/${id}${path}` }, () => ok, WorkspaceMsg.Failed));
     return WorkspaceMsg.match(msg, {
       Pause: () => run("POST", "/pause", WorkspaceMsg.Done()),
       Delete: () => run("DELETE", "", WorkspaceMsg.Deleted()),
       Deleted: () => $.run(home()),
-      Copy: () => $.run(Copy.make({ text: `curl -fsSL ${api}/connect | OLO_KEY=${key} OLO_WORKSPACE=${id} sh` })),
+      Connect: () =>
+        $.evolve({ error: null }).run(mint(`workspace ${short(id)}`, WorkspaceMsg.Connected, WorkspaceMsg.Failed)),
+      Connected: ({ key }) => $.evolve({ key }),
+      Copy: () => {
+        const [before, after] = connect(id);
+        return $.run(Copy.make({ text: `${before}${$.model.key ?? ""}${after}` }));
+      },
       Done: () => $.model,
-      Failed: ({ error }) => error,
+      Failed: ({ error }) => $.evolve({ error }),
     });
   },
-  view: (h, error) => {
-    const { id, api, key } = h.props;
+  view: (h, { key, error }) => {
+    const { id } = h.props;
     const w = list(h.queries.workspaces).find((x) => x.id === id);
     if (w === undefined) return page(h, [h.h1.class("mono").children(id)], [h.p.class("muted").children("loading…")]);
     const busy = h.isRunning(Call);
@@ -147,19 +172,18 @@ const WorkspacePage = Html.component({
             h.tr(h.td("sessions"), h.td(String(list(h.queries.sessions).filter((s) => s.workspace === id).length)))
           )
         ),
-        offline && h.p("Run this on the machine you want to use (this page updates once it connects):"),
+        offline && key === null && h.p(button(h, "Create connect command", WorkspaceMsg.Connect(), h.isRunning(Mint))),
+        offline && key !== null && h.p("Run this on the machine you want to use (this page updates once it connects):"),
         offline &&
+          key !== null &&
           h.p
             .class("cmd")
             .children(
-              h.code(
-                `curl -fsSL ${api}/connect | OLO_KEY=`,
-                h.span.class("secret").children(key),
-                ` OLO_WORKSPACE=${id} sh`
-              ),
+              h.code(connect(id)[0], h.span.class("secret").children(key), connect(id)[1]),
               " ",
               button(h, "Copy", WorkspaceMsg.Copy())
             ),
+        offline && key !== null && h.p.class("muted").children("It contains a new API key and is shown only once."),
         h.p(link(h, AppRoute.NewSession.href({ search: { workspace: id } }), "New session here")),
       ]
     );
@@ -449,6 +473,74 @@ const SessionPage = Html.component({
   },
 });
 
+const KeysMsg = UiSchema.TaggedEnum({
+  Named: { name: Schema.String },
+  Mint: {},
+  Minted: { key: Schema.String },
+  Revoke: { id: Schema.String },
+  Copy: {},
+  Done: {},
+  Failed: { error: Schema.String },
+});
+const KeysPage = Html.component({
+  name: "KeysPage",
+  model: Schema.Struct({ name: Schema.String, key: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) }),
+  message: KeysMsg,
+  queries: { keys: { query: Keys, ...always } },
+}).make({
+  init: () => ({ name: "", key: null, error: null }),
+  update: {
+    Named: ($, { name }) => $.evolve({ name }),
+    Mint: ($) => $.evolve({ error: null }).run(mint($.model.name.trim(), KeysMsg.Minted, KeysMsg.Failed)),
+    Minted: ($, { key }) => $.evolve({ key, name: "" }),
+    Revoke: ($, { id }) =>
+      $.evolve({ error: null }).run(
+        call({ method: "DELETE", path: `/keys/${id}` }, () => KeysMsg.Done(), KeysMsg.Failed)
+      ),
+    Copy: ($) => $.run(Copy.make({ text: $.model.key ?? "" })),
+    Done: ($) => $.model,
+    Failed: ($, { error }) => $.evolve({ error }),
+  },
+  view: (h, { name, key, error }) => {
+    const keys = list(h.queries.keys);
+    return page(
+      h,
+      [h.h1("API keys")],
+      [
+        h.p.class("muted").children("For machines and scripts: send as ", h.code("Authorization: Bearer <key>"), "."),
+        h.form.on("submit", KeysMsg.Mint()).children(
+          h.input
+            .attrs({ placeholder: "name (optional)", size: "30" })
+            .value(name)
+            .on("input", ({ value }) => KeysMsg.Named({ name: value })),
+          " ",
+          h.button.attr("type", "submit").disabled(h.isRunning(Mint)).children("New key")
+        ),
+        key !== null && h.p.class("cmd").children(h.code(key), " ", button(h, "Copy", KeysMsg.Copy())),
+        key !== null && h.p.class("muted").children("Copy it now. It won't be shown again."),
+        failed(h, error),
+        failed(h, Option.getOrNull(AsyncResult.error(h.queries.keys))),
+        h.table(
+          h.tbody(
+            keys.length === 0
+              ? h.tr(h.td.class("muted").children("no keys yet"))
+              : keys.map((k) =>
+                  h.tr
+                    .key(k.id)
+                    .children(
+                      h.td(k.name ?? "untitled"),
+                      h.td.class("mono").children(short(k.id)),
+                      h.td.class("muted").children(new Date(k.created).toLocaleString()),
+                      h.td(button(h, "Revoke", KeysMsg.Revoke({ id: k.id }), h.isRunning(Call)))
+                    )
+                )
+          )
+        ),
+      ]
+    );
+  },
+});
+
 const focusOf = (route: AppRoute, sessions: ReadonlyArray<Session>) => {
   if (route._tag === "Workspace") return route.params.id;
   if (route._tag === "NewSession") return route.search.workspace ?? "";
@@ -458,30 +550,24 @@ const focusOf = (route: AppRoute, sessions: ReadonlyArray<Session>) => {
 };
 const AppMsg = UiSchema.TaggedEnum({
   Routed: { route: AppRoute },
-  Saved: { api: Schema.String, key: Schema.String },
+  Reload: {},
   Create: { kind: Schema.String },
   Created: { id: Schema.String },
   Failed: { error: Schema.String },
 });
-const AppProps = Schema.Struct({ route: AppRoute, api: Schema.String, key: Schema.String });
-const AppModel = Schema.Struct({ ...AppProps.fields, error: Schema.NullOr(Schema.String) });
-const ready = ({ model }: { readonly model: typeof AppModel.Type }) =>
-  model.api === "" || model.key === "" ? undefined : {};
+const AppProps = Schema.Struct({ route: AppRoute });
 const App = Html.component({
   name: "App",
   props: AppProps,
-  model: AppModel,
+  model: Schema.Struct({ ...AppProps.fields, error: Schema.NullOr(Schema.String) }),
   message: AppMsg,
-  queries: { workspaces: { query: Workspaces, args: ready }, sessions: { query: Sessions, args: ready } },
+  queries: { workspaces: { query: Workspaces, ...always }, sessions: { query: Sessions, ...always } },
 })
   .make({
     init: ($) => ({ ...$.props, error: null }),
     update: {
       Routed: ($, { route }) => $.evolve({ route }),
-      Saved: ($, saved) => {
-        const next = { api: saved.api.trim().replace(/\/+$/u, ""), key: saved.key.trim() };
-        return $.evolve(next).run(Save.make(next), home());
-      },
+      Reload: ($) => $.run(Reload.make()),
       Create: ($, { kind }) =>
         $.evolve({ error: null }).run(
           call({ method: "POST", path: "/workspaces", body: { kind } }, AppMsg.Created, AppMsg.Failed)
@@ -490,7 +576,7 @@ const App = Html.component({
       Failed: ($, { error }) => $.evolve({ error }),
     },
     subscriptions: ({ model }) => [Router.subscription(AppRoute, model.route, (route) => AppMsg.Routed({ route }))],
-    view: (h, { route, api, key, error: failure }) => {
+    view: (h, { route, error: failure }) => {
       const workspaces = list(h.queries.workspaces);
       const sessions = list(h.queries.sessions);
       const focus = focusOf(route, sessions);
@@ -500,48 +586,32 @@ const App = Html.component({
         Option.orElse(AsyncResult.error(h.queries.sessions), () => AsyncResult.error(h.queries.workspaces)),
         () => failure
       );
-      const field = (name: string, label: string, type: string, placeholder: string, value: string) =>
-        h.p(h.label(label, h.input.attrs({ name, type, placeholder, value, required: "", size: "44" })));
-      const settings = page(
-        h,
-        [h.h1("Connect")],
-        [
-          h.p("Point this client at an olo API. The URL and key stay in this browser."),
-          h.form
-            .on("submit", ({ fields }) => AppMsg.Saved({ api: fields.api ?? "", key: fields.key ?? "" }))
-            .children(
-              field("api", "API URL ", "url", "https://olo.example.com", api),
-              field("key", "API key ", "password", "olo_…", key),
-              h.button.attr("type", "submit").children("Save")
-            ),
-        ]
-      );
+      if (error === signedOut) {
+        const reload = h.a.attr("href", "").on("click", AppMsg.Reload(), { preventDefault: true });
+        return page(h, [h.h1("olo")], [h.p(signedOut, " ", reload.children("Reload to sign in again."))]);
+      }
       const welcome = page(
         h,
         [h.h1("olo")],
         [h.p(link(h, AppRoute.NewSession.href(), "Start a new session"), " or pick one on the left.")]
       );
-      const main =
-        api === "" || key === ""
-          ? settings
-          : AppRoute.match(route, {
-              Home: () => welcome,
-              NotFound: () => welcome,
-              Key: () => settings,
-              NewSession: ({ search }) =>
-                NewSessionPage(h, {
-                  key: `new:${search.workspace ?? ""}`,
-                  props: { workspace: search.workspace ?? "" },
-                }),
-              Workspace: ({ params }) =>
-                WorkspacePage(h, { key: `w:${params.id}`, props: { id: params.id, api, key } }),
-              Session: ({ params }) => SessionPage(h, { key: `s:${params.id}`, props: { id: params.id } }),
-            });
+      const main = AppRoute.match(route, {
+        Home: () => welcome,
+        NotFound: () => welcome,
+        Keys: () => KeysPage(h, { key: "keys" }),
+        NewSession: ({ search }) =>
+          NewSessionPage(h, {
+            key: `new:${search.workspace ?? ""}`,
+            props: { workspace: search.workspace ?? "" },
+          }),
+        Workspace: ({ params }) => WorkspacePage(h, { key: `w:${params.id}`, props: { id: params.id } }),
+        Session: ({ params }) => SessionPage(h, { key: `s:${params.id}`, props: { id: params.id } }),
+      });
       return h.div
         .class("app")
         .children(
           h.aside(
-            h.p(link(h, AppRoute.Home.href(), "olo"), " ", link(h, AppRoute.Key.href(), "settings")),
+            h.p(link(h, AppRoute.Home.href(), "olo"), " ", link(h, AppRoute.Keys.href(), "keys")),
             failed(h, error),
             h.h2("Workspaces"),
             h.p(
@@ -590,10 +660,14 @@ const App = Html.component({
         );
     },
   })
-  .pipe(Component.provide(Layer.mergeAll(Workspaces.layer, Sessions.layer, Accounts.layer, Call.layer, Save.layer)));
+  .pipe(
+    Component.provide(
+      Layer.mergeAll(Workspaces.layer, Sessions.layer, Accounts.layer, Keys.layer, Call.layer, Mint.layer)
+    )
+  );
 
 BrowserHost.mount(
   App,
-  Effect.map(Router.currentRoute(AppRoute), (route) => ({ route, ...stored() })),
+  Effect.map(Router.currentRoute(AppRoute), (route) => ({ route })),
   document.body
 ).pipe(Layer.provide(BrowserRouter.layerHash({ routes: AppRoute })), Layer.launch, Effect.runFork);

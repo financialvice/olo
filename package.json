@@ -3,14 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun build agent/install.ts --target=bun --outdir=agent/dist && bun build agent/agent.ts --target=bun --outfile=agent/dist/agent.txt",
+    "build": "bun build agent/install.ts --target=bun --outdir=agent/dist && bun build agent/agent.ts --target=bun --outfile=agent/dist/agent.txt && bun build --compile --target=browser --minify examples/effect-ui/index.html --outdir examples/effect-ui/dist",
     "deploy": "bun run build && cf deploy",
     "format": "oxfmt && oxlint --fix",
     "lint": "oxfmt --check && oxlint --deny-warnings",
     "typecheck": "bun run build && tsc -p . && tsc -p agent && tsc -p examples"
   },
   "dependencies": {
-    "effect": "4.2.0"
+    "effect": "4.2.0",
+    "jose": "^6.3.0"
   },
   "devDependencies": {
     "@cloudflare/oxlint-config": "0.2.0",

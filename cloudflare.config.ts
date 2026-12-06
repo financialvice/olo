@@ -15,7 +15,7 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-12-04",
     compatibilityFlags: ["nodejs_als"],
-    env: { OLO_TOKEN: bindings.secret(), VERSION: bindings.versionMetadata() },
+    env: { VERSION: bindings.versionMetadata() },
     exports: {
       Workspace: exports.durableObject({ storage: "sqlite", container: workspace }),
       Session: exports.durableObject({ storage: "sqlite" }),
