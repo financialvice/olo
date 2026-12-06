@@ -1,15 +1,14 @@
+import cloudflare from "@cloudflare/oxlint-config";
 import landmines from "@interfere/landmines/configs/all.json" with { type: "json" };
 import { defineConfig } from "oxlint";
-import antiSlop from "ultracite/oxlint/anti-slop";
 import core from "ultracite/oxlint/core";
 
 export default defineConfig({
   env: core.env,
-  extends: [core, antiSlop, landmines],
+  extends: [core, cloudflare, landmines],
   ignorePatterns: core.ignorePatterns,
   options: { typeAware: true },
   rules: {
-    "anti-slop/require-readable-spacing": "off",
     "landmines/padding-between-statements": "off",
     curly: ["error", "multi-line"],
     "max-classes-per-file": "off",
@@ -20,4 +19,8 @@ export default defineConfig({
     "landmines/max-exports-per-module": "off",
     "landmines/max-file-lines": "off",
   },
+  overrides: [
+    { files: ["agent/agent.ts"], rules: { "no-console": "off" } },
+    { files: ["cloudflare.config.ts"], rules: { "import/no-namespace": "off" } },
+  ],
 });

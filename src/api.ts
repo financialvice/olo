@@ -83,7 +83,7 @@ export const Restart = Schema.Struct({ account: Schema.optional(Schema.String) }
 export interface Model {
   id: string;
   name: string;
-  efforts: readonly string[];
+  efforts: ReadonlyArray<string>;
   default?: boolean;
   effort?: string;
 }
@@ -101,7 +101,7 @@ export interface HookCall {
 }
 
 export type Event =
-  | { type: "session.created"; id: string; workspace: string; agent: Agent }
+  | { type: "session.created"; id: string; workspace: string; agent: Agent; account: string }
   | ({ type: "message" } & Msg)
   | { type: "workspace.ready"; ms: number }
   | { type: "workspace.disconnected" }

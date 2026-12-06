@@ -64,7 +64,7 @@ const mcp = (servers?: McpServers) =>
 export class Agy extends Harness<Out> {
   fresh = true;
   inflight = 0;
-  queue: Send[] = [];
+  queue: Array<Send> = [];
   override readonly dedupes: boolean = false;
   usage: Record<string, number> = {};
 

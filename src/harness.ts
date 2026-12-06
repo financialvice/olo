@@ -9,7 +9,7 @@ export interface Io {
   get: (key: string) => string | undefined;
   set: (key: string, value?: string) => void;
   hookCommand: (index: number) => string;
-  models: (models: Model[]) => void;
+  models: (models: Array<Model>) => void;
   ack: (key?: string | null) => void;
 }
 
@@ -27,7 +27,7 @@ export interface Launch {
 }
 
 export interface Spec {
-  cmd: string[];
+  cmd: Array<string>;
   env: Record<string, string>;
   files?: Record<string, string>;
 }
@@ -123,7 +123,7 @@ export abstract class Harness<M> {
   abstract line(raw: Schema.Json): Promise<void> | void;
 
   nativeHooks(names: Readonly<Record<HookOn, string>>, flat = false) {
-    const out: Record<string, Wire[]> = {};
+    const out: Record<string, Array<Wire>> = {};
     for (const [i, h] of (this.agent.hooks ?? []).entries()) {
       const handler = { type: "command", command: this.io.hookCommand(i), timeout: h.timeout ?? 30 };
       const name = names[h.on];

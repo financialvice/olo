@@ -22,11 +22,11 @@ export class Account extends DurableObject<Env> {
 
   info() {
     const a = this.account;
-    const models = this.kv.get<Model[]>("models") ?? [];
+    const models = this.kv.get<Array<Model>>("models") ?? [];
     return { harness: a.harness ?? null, models, env: Object.keys(a.env ?? {}), files: Object.keys(a.files ?? {}) };
   }
 
-  models(models: Model[]) {
+  models(models: Array<Model>) {
     this.kv.put("models", models);
   }
 

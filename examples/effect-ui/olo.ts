@@ -50,6 +50,7 @@ const Data = Schema.Struct({
   message: json,
   agent: Schema.optional(Agent),
   workspace: str,
+  account: str,
   on: str,
   runtime: str,
   resumed: Schema.optional(Schema.Boolean),
@@ -153,7 +154,8 @@ export const Copy = Command.make("olo/Copy", { args: { text: Schema.String } }, 
 
 const Page = Schema.Struct({ events: Schema.Array(Event), next: Schema.Number });
 
-const step = (batch: readonly Event[], next: number) => [batch, next] satisfies readonly [readonly Event[], number];
+const step = (batch: ReadonlyArray<Event>, next: number) =>
+  [batch, next] satisfies readonly [ReadonlyArray<Event>, number];
 
 export const follow = (id: string) =>
   Stream.unfold(0, (after) =>

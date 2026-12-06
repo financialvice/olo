@@ -11,7 +11,7 @@ import { install } from "./install.ts";
 interface Proc {
   p: Subprocess;
   write?: (d: string) => void;
-  lines: string[];
+  lines: Array<string>;
   base: number;
   seen: Set<string>;
   bridge?: string;
@@ -22,7 +22,7 @@ interface Reply {
   out: string;
 }
 interface Launch {
-  cmd: readonly string[];
+  cmd: ReadonlyArray<string>;
   env: Readonly<Record<string, string>>;
   cwd: string;
 }

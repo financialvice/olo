@@ -179,7 +179,7 @@ export class Codex extends Harness<Out> {
     if (this.io.get("turn") !== undefined) this.adopt();
   }
 
-  reconcile(turns: readonly Turn[]) {
+  reconcile(turns: ReadonlyArray<Turn>) {
     const id = this.io.get("turn");
     if (id === undefined) return;
     const last = turns.find((u) => u.id === id);

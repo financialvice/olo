@@ -39,7 +39,7 @@ const wsState = (w: Workspace) => {
 };
 const wsLabel = (w: Workspace) => `${w.kind === "remote" ? "remote" : "cloud"} · ${wsState(w)}`;
 const up = (w: Workspace) => (w.running || w.connected ? "●" : "○");
-const list = <A>(r: AsyncResult.AsyncResult<readonly A[], string>) => AsyncResult.getOrElse(r, () => []);
+const list = <A>(r: AsyncResult.AsyncResult<ReadonlyArray<A>, string>) => AsyncResult.getOrElse(r, () => []);
 const always = { args: () => ({}) };
 
 const page = <M, T extends View.Children<M>, B extends View.Children<M>>(h: Html.H<M>, top: T, body: B) =>
@@ -65,7 +65,7 @@ const option = (value: string, label = value) => ({ value, label });
 const select = <M>(
   h: Html.H<M>,
   value: string,
-  options: readonly { readonly value: string; readonly label: string }[],
+  options: ReadonlyArray<{ readonly value: string; readonly label: string }>,
   on: (value: string) => M
 ) =>
   h.select
@@ -182,7 +182,7 @@ const NewMsg = UiSchema.TaggedEnum({
   Started: { id: Schema.String },
   Failed: { error: Schema.String },
 });
-const accountFor = (accounts: readonly Account[], f: Form) => {
+const accountFor = (accounts: ReadonlyArray<Account>, f: Form) => {
   const mine = accounts.filter((a) => a.harness === null || a.harness === f.harness);
   const account = mine.find((a) => a.name === f.account) ?? mine.find((a) => a.name === f.harness) ?? mine[0];
   return { mine, account };
@@ -326,9 +326,9 @@ const said = <M>(h: Html.H<M>, { type, data: d }: Event) => {
     h.small.class("muted").children(cost > 0 ? `${secs(d)} · $${cost.toFixed(4)}` : secs(d))
   );
 };
-const transcript = <M>(h: Html.H<M>, events: readonly Event[]) => {
-  const out: View.Content<M>[] = [];
-  let steps: string[] = [];
+const transcript = <M>(h: Html.H<M>, events: ReadonlyArray<Event>) => {
+  const out: Array<View.Content<M>> = [];
+  let steps: Array<string> = [];
   const flush = (note: string) => {
     const lines = steps.map((s) => h.div.attr("title", s).children(s));
     if (steps.length > 0) out.push(h.details(h.summary(plural(steps.length, "step") + note), lines));
@@ -350,21 +350,23 @@ const status = (ended: boolean, running: boolean) => {
   if (ended) return { dot: "–", label: "ended" };
   return running ? { dot: "◐", label: "working…" } : { dot: "○", label: "idle" };
 };
-const stateOf = (events: readonly Event[], s: Session | undefined) => {
-  let agent: Agent | undefined = s?.agent;
-  let workspace = s?.workspace ?? "";
+const stateOf = (events: ReadonlyArray<Event>) => {
+  let agent: Agent | undefined;
+  let workspace = "";
+  let account = "";
   let running = false;
-  let ended = s?.status === "ended";
-  let title = s?.title ?? "";
+  let ended = false;
+  let title = "";
   for (const { type, data } of events) {
     agent = data.agent ?? agent;
     workspace = data.workspace ?? workspace;
+    account = data.account ?? account;
     if (type === "turn.started") running = true;
     if (type === "turn.completed" || type === "session.idle") running = false;
     if (type === "session.ended") ended = true;
     if (type === "message" && title === "") title = data.text ?? "";
   }
-  return { agent, workspace, ended, running: running && !ended, title: title === "" ? "untitled" : title };
+  return { agent, workspace, account, ended, running: running && !ended, title: title === "" ? "untitled" : title };
 };
 
 const SessionMsg = UiSchema.TaggedEnum({
@@ -382,7 +384,7 @@ const SessionPage = Html.component({
   props: Schema.Struct({ id: Schema.String }),
   model: Schema.Struct({ events: Schema.Array(Event), draft: Schema.String, error: Schema.NullOr(Schema.String) }),
   message: SessionMsg,
-  queries: { sessions: { query: Sessions, ...always }, accounts: { query: Accounts, ...always } },
+  queries: { accounts: { query: Accounts, ...always } },
 }).make({
   init: () => ({ events: [], draft: "", error: null }),
   update: ($, msg) => {
@@ -409,16 +411,15 @@ const SessionPage = Html.component({
     ),
   ],
   view: (h, m) => {
-    const s = list(h.queries.sessions).find((x) => x.id === h.props.id);
-    const { agent, workspace, ended, running, title } = stateOf(m.events, s);
-    const account = list(h.queries.accounts).find((a) => a.name === s?.account);
+    const { agent, workspace, account: name, ended, running, title } = stateOf(m.events);
+    const account = list(h.queries.accounts).find((a) => a.name === name);
     const pick = pickers(h, account, agent ?? {}, (p) => SessionMsg.Switch(p));
     return page(
       h,
       [
         h.h1.attr("title", title).children(title),
         h.span(agent?.harness ?? ""),
-        h.span.class("muted").children(s?.account ?? ""),
+        h.span.class("muted").children(name),
         !ended && pick.model,
         !ended && pick.effort,
         workspace !== "" &&
@@ -448,7 +449,7 @@ const SessionPage = Html.component({
   },
 });
 
-const focusOf = (route: AppRoute, sessions: readonly Session[]) => {
+const focusOf = (route: AppRoute, sessions: ReadonlyArray<Session>) => {
   if (route._tag === "Workspace") return route.params.id;
   if (route._tag === "NewSession") return route.search.workspace ?? "";
   if (route._tag !== "Session") return "";

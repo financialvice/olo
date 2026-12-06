@@ -15,7 +15,7 @@ export class User extends DurableObject<Env> {
   kv = this.ctx.storage.kv;
 
   get keys() {
-    return this.kv.get<KeyInfo[]>("keys") ?? [];
+    return this.kv.get<Array<KeyInfo>>("keys") ?? [];
   }
 
   async mint(user: string, name?: string) {
@@ -27,7 +27,9 @@ export class User extends DurableObject<Env> {
   }
 
   accounts(add?: string) {
-    const names = [...new Set([...(this.kv.get<string[]>("accounts") ?? []), ...(add === undefined ? [] : [add])])];
+    const names = [
+      ...new Set([...(this.kv.get<Array<string>>("accounts") ?? []), ...(add === undefined ? [] : [add])]),
+    ];
     this.kv.put("accounts", names.toSorted());
     return names.toSorted();
   }

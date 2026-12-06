@@ -210,7 +210,7 @@ export class Session extends DurableObject<Env> {
     const { workspace, agent, account, origin, user } = b;
     const secret = crypto.randomUUID();
     this.kv.put("config", { id, workspace, agent, account, status: "active", origin, secret, user } satisfies Config);
-    this.append({ type: "session.created", id, workspace, agent });
+    this.append({ type: "session.created", id, workspace, agent, account });
     await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
     if (b.input === undefined) this.ctx.waitUntil(this.warm());
     else await this.message({ text: b.input });
@@ -465,7 +465,7 @@ export class Session extends DurableObject<Env> {
     return { ok: true };
   }
 
-  async events(after: number, types: string[], wait: number) {
+  async events(after: number, types: Array<string>, wait: number) {
     const match = (type: string) =>
       types.length === 0 || types.some((p) => (p.endsWith("*") ? type.startsWith(p.slice(0, -1)) : type === p));
     const read = () =>

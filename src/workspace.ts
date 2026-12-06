@@ -59,7 +59,7 @@ export class Workspace extends DurableObject<Env> {
   }
 
   get sessions() {
-    return this.kv.get<string[]>("sessions") ?? [];
+    return this.kv.get<Array<string>>("sessions") ?? [];
   }
 
   init(id: string, name: string, kind: Kind, snapshot?: Snapshot) {
@@ -124,7 +124,7 @@ export class Workspace extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
   }
 
-  async serve(key: string, cmd: string[], opts: Spawn, port?: number, token?: string) {
+  async serve(key: string, cmd: Array<string>, opts: Spawn, port?: number, token?: string) {
     await this.up();
     const r = await this.request({ t: "serve", id: crypto.randomUUID(), key, port, token, cmd, ...opts });
     if (r.code !== 0) throw new Error(`serve: ${r.out}`);
@@ -276,7 +276,7 @@ export class Workspace extends DurableObject<Env> {
   }
 
   webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
-    const m = parse(raw instanceof ArrayBuffer ? new TextDecoder().decode(raw) : raw);
+    const m = parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
     if (m.t === "hello" && m.v !== VERSION) return ws.close(4000, "agent outdated");
     if (m.t === "hello") return this.hello(m.cwd, m.home);
     if (m.t === "reply") {

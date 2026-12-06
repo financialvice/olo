@@ -2,7 +2,14 @@ import { Schema } from "effect";
 
 export const VERSION = 2;
 
-export type Wire = string | number | boolean | null | undefined | readonly Wire[] | { readonly [key: string]: Wire };
+export type Wire =
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | ReadonlyArray<Wire>
+  | { readonly [key: string]: Wire };
 
 const Id = { id: Schema.String };
 const Launch = {
