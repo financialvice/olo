@@ -7,7 +7,7 @@
     "deploy": "bun run build && cf deploy",
     "format": "oxfmt && oxlint --fix",
     "lint": "oxfmt --check && oxlint --deny-warnings",
-    "typecheck": "bun run build && tsc -p . && tsc -p agent"
+    "typecheck": "bun run build && tsc -p . && tsc -p agent && tsc -p examples"
   },
   "dependencies": {
     "effect": "4.2.0"

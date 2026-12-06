@@ -2,7 +2,6 @@ import { Schema } from "effect";
 
 import { AgentPatch, Cred, Exec, Msg, NewKey, NewSession, NewWorkspace, Restart } from "./api.ts";
 import type { Kind } from "./api.ts";
-import ui from "./ui.html";
 import type { Indexed } from "./users.ts";
 import { quote, scoped, sha256, write } from "./util.ts";
 
@@ -25,6 +24,11 @@ const body = {
 };
 const json = (data: Parameters<typeof Response.json>[0], status = 200) => Response.json(data, { status });
 const missing = () => json({ error: "not found" }, 404);
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE",
+  "access-control-allow-headers": "authorization, content-type",
+};
 const install = (origin: string) => `set -e
 : "\${OLO_KEY:?set OLO_KEY}" "\${OLO_WORKSPACE:?set OLO_WORKSPACE}"
 d="$HOME/olo-workspaces/$OLO_WORKSPACE"
@@ -149,7 +153,6 @@ const authenticate = async (req: Request, ctx: ExecutionContext) => {
 const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
   const url = new URL(req.url);
   const [root, id] = url.pathname.split("/").filter(Boolean);
-  if (root === undefined) return new Response(ui, { headers: { "content-type": "text/html; charset=utf-8" } });
   if (root === "connect") return new Response(install(url.origin), { headers: { "content-type": "text/x-sh" } });
   if (root === "hooks" && id !== undefined && req.method === "POST") {
     const q = url.searchParams;
@@ -170,14 +173,23 @@ const route = async (req: Request, env: Env, ctx: ExecutionContext) => {
   return missing();
 };
 
+const handle = async (req: Request, env: Env, ctx: ExecutionContext) => {
+  try {
+    return await route(req, env, ctx);
+  } catch (error) {
+    const message = String(error);
+    if (Schema.isSchemaError(error)) return json({ error: message }, 400);
+    return json({ error: message }, message.includes("not found") ? 404 : 500);
+  }
+};
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext) {
-    try {
-      return await route(req, env, ctx);
-    } catch (error) {
-      const message = String(error);
-      if (Schema.isSchemaError(error)) return json({ error: message }, 400);
-      return json({ error: message }, message.includes("not found") ? 404 : 500);
-    }
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    const r = await handle(req, env, ctx);
+    if (r.webSocket) return r;
+    const out = new Response(r.body, r);
+    for (const [k, v] of Object.entries(CORS)) out.headers.set(k, v);
+    return out;
   },
 };

@@ -197,7 +197,7 @@
   <body>
     <aside>
       <div style="display: flex; justify-content: space-between">
-        <b>olo</b> <a href="#key" class="muted small">key</a>
+        <b>olo</b> <a href="#key" class="muted small">connect</a>
       </div>
       <h2>Workspaces <a href="#neww" class="small">+ new</a></h2>
       <ul id="workspaces"></ul>
@@ -235,6 +235,7 @@
       };
       const state = {
         key: localStorage.getItem("olo") ?? "",
+        base: localStorage.getItem("olo.api") ?? "",
         workspaces: [],
         sessions: [],
         accounts: [],
@@ -243,7 +244,7 @@
       };
 
       const api = async (path, body, method) => {
-        const r = await fetch(path, {
+        const r = await fetch(state.base + path, {
           method: method ?? (body ? "POST" : "GET"),
           headers: { authorization: `Bearer ${state.key}`, "content-type": "application/json" },
           body: body && JSON.stringify(body),
@@ -368,28 +369,33 @@
       };
 
       const keyView = () => {
+        const base = h("input", { placeholder: "https://olo.example.com", value: state.base, size: 40 });
         const input = h("input", { type: "password", placeholder: "olo_…", value: state.key, size: 40 });
         const save = async () => {
+          state.base = base.value.trim().replace(/\/+$/, "");
           state.key = input.value.trim();
+          localStorage.setItem("olo.api", state.base);
           localStorage.setItem("olo", state.key);
           await boot();
           location.hash = "";
+          route();
         };
         input.onkeydown = (e) => {
           if (e.key === "Enter") save();
         };
         view(
-          [h("h1", {}, "API key")],
+          [h("h1", {}, "Connect")],
           [
-            h("p", {}, "Paste an olo API key. It stays in this browser."),
-            h("p", {}, input, " ", h("button", { onclick: save }, "Save")),
+            h("p", {}, "olo API URL and key. Both stay in this browser."),
+            h("label", {}, "url ", base),
+            h("label", {}, "key ", input, " ", h("button", { onclick: save }, "Save")),
           ]
         );
-        input.focus();
+        (state.base ? input : base).focus();
       };
 
       const connect = (id) => [
-        `curl -fsSL ${location.origin}/connect | OLO_KEY=`,
+        `curl -fsSL ${state.base}/connect | OLO_KEY=`,
         h("span", { class: "secret" }, state.key),
         ` OLO_WORKSPACE=${id} sh`,
       ];
@@ -746,7 +752,7 @@
 
       const route = () => {
         sidebar();
-        if (!state.key) return keyView();
+        if (!state.key || !state.base) return keyView();
         const { kind, id } = where();
         if (kind === "s") return sessionView(id).catch(failed("Session"));
         if (kind === "w") return workspaceView(id).catch(failed("Workspace"));

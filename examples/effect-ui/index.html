@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>olo</title>
+    <style>
+      body {
+        margin: 0;
+        font:
+          14px/1.45 system-ui,
+          sans-serif;
+      }
+      .app {
+        height: 100dvh;
+        display: grid;
+        grid-template-columns: 260px 1fr;
+      }
+      aside {
+        border-right: 1px solid #ccc;
+        overflow: auto;
+        padding: 0 12px;
+      }
+      aside h2 {
+        font-size: 13px;
+        margin: 16px 0 4px;
+      }
+      aside ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      aside li {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .on {
+        font-weight: bold;
+      }
+      .muted {
+        color: #777;
+      }
+      .err {
+        color: #b00;
+        white-space: pre-wrap;
+      }
+      .mono,
+      code,
+      pre {
+        font-family: ui-monospace, Menlo, monospace;
+        font-size: 12px;
+      }
+      main {
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+        min-width: 0;
+        min-height: 0;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 8px;
+        padding: 8px 16px;
+        border-bottom: 1px solid #ccc;
+      }
+      header h1 {
+        font-size: 16px;
+        margin: 0;
+        flex: 1 1 200px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .scroll {
+        overflow: auto;
+        padding: 0 16px 24px;
+      }
+      .chat .scroll {
+        display: flex;
+        flex-direction: column-reverse;
+      }
+      .col {
+        max-width: 760px;
+      }
+      .you {
+        border-left: 3px solid;
+        padding-left: 8px;
+        margin: 20px 0 8px;
+        white-space: pre-wrap;
+      }
+      .reply {
+        white-space: pre-wrap;
+        margin-top: 8px;
+      }
+      pre {
+        background: #f3f3f3;
+        padding: 8px;
+        overflow: auto;
+      }
+      details {
+        color: #777;
+        font-size: 12px;
+        margin: 4px 0;
+      }
+      details div {
+        font-family: ui-monospace, Menlo, monospace;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      footer {
+        display: flex;
+        gap: 8px;
+        padding: 8px 16px;
+        border-top: 1px solid #ccc;
+      }
+      textarea {
+        font: inherit;
+        width: 100%;
+        max-width: 760px;
+        box-sizing: border-box;
+      }
+      .cmd code {
+        user-select: all;
+      }
+      .secret {
+        filter: blur(4px);
+      }
+      .cmd:hover .secret {
+        filter: none;
+      }
+      td {
+        padding-right: 16px;
+      }
+    </style>
+    <script type="module" src="./main.ts"></script>
+  </head>
+  <body></body>
+</html>
