@@ -106,8 +106,8 @@ const bearer: (typeof Auth.Service)["bearer"] = Effect.fn("Auth.bearer")(functio
   if (!key) return yield* unauthorized;
   const hash = yield* Effect.promise(async () => await sha256(key));
   const user =
-    env.DEV_KEY_HASH === hash
-      ? "local"
+    env.OWNER_KEY_HASH === hash
+      ? env.OWNER
       : yield* attempt(async () => await objects.Key.getByName(hash).user()).pipe(
           Effect.retry(backoff),
           Effect.mapError(internal)
@@ -242,7 +242,7 @@ const FeedbackLimitLive = Layer.succeed(FeedbackLimit, (app) =>
 );
 const inbox = () => objects.User.getByName("feedback");
 const readInbox = Effect.fnUntraced(function* readInbox<A>(read: (index: ReturnType<typeof inbox>) => PromiseLike<A>) {
-  if ((yield* Principal) !== env.FEEDBACK_OWNER) return yield* Forbidden.make({ error: "Owner access required" });
+  if ((yield* Principal) !== env.OWNER) return yield* Forbidden.make({ error: "Owner access required" });
   return yield* retryRpc(() => read(inbox()));
 });
 const multipart = Effect.fnUntraced(function* multipart(

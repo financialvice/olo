@@ -823,6 +823,6 @@ export const Api = HttpApi.make("olo")
       transform: (spec) => compact(spec, numbers),
       version: "2.0.0",
       description:
-        "Run Codex, Claude Code or Antigravity (agy) with your subscription. Use an Olo bearer key or Cloudflare Access. POST /threads, then poll /threads/{id}/events. Timestamps are Unix milliseconds.",
+        "Run Codex, Claude Code or Antigravity (agy) with your subscription. Use an Olo bearer key. Cloudflare Access is optional. POST /threads, then poll /threads/{id}/events. Timestamps are Unix milliseconds.",
     })
   );

@@ -15,7 +15,11 @@ const base = Container("base", { schedulingPolicy: "durable_object", context: ".
 const api = Effect.gen(function* stack() {
   const { dev } = yield* AlchemyContext;
   const prod = !dev && (yield* Stage) === "prod";
-  const local = dev ? yield* Config.schema(Schema.Redacted(Schema.NonEmptyString), "OLO_DEV_KEY") : undefined;
+  const access = dev ? undefined : yield* team.pipe(Config.withDefault(undefined));
+  const ownerKey =
+    access === undefined
+      ? yield* Config.schema(Schema.Redacted(Schema.String.check(Schema.isMinLength(32))), "OLO_OWNER_KEY")
+      : undefined;
   const logLevel = yield* Config.schema(
     Schema.Literals(["debug", "info", "warn", "error", "off"]),
     "OLO_LOG_LEVEL"
@@ -34,18 +38,19 @@ const api = Effect.gen(function* stack() {
     Container(name, { context, dockerfile: "Dockerfile", schedulingPolicy: "durable_object" })
   );
   const bindings = {
-    ACCESS: dev
-      ? null
-      : {
-          issuer: `https://${yield* team}.cloudflareaccess.com`,
-          audience: yield* Config.NonEmptyString("OLO_ACCESS_AUD"),
-        },
+    ACCESS:
+      access === undefined
+        ? null
+        : {
+            issuer: `https://${access}.cloudflareaccess.com`,
+            audience: yield* Config.NonEmptyString("OLO_ACCESS_AUD"),
+          },
     IMAGES: ["base", ...Object.keys(images)].join(","),
     LOG_LEVEL: logLevel,
     FILES: R2.Bucket("Files"),
     FEEDBACK_DAILY_BYTES: (yield* positive("OLO_FEEDBACK_DAILY_MIB", 64)) * 1024 * 1024,
     VERSION: Workers.VersionMetadata(),
-    FEEDBACK_OWNER: dev ? "local" : (yield* Config.NonEmptyString("OLO_FEEDBACK_OWNER")).toLowerCase(),
+    OWNER: access === undefined ? "local" : (yield* Config.NonEmptyString("OLO_FEEDBACK_OWNER")).toLowerCase(),
     FEEDBACK_LIMIT: Workers.RateLimit("FEEDBACK_LIMIT", {
       namespaceId: 864_201,
       simple: { limit: yield* positive("OLO_FEEDBACK_PER_MINUTE", 10), period: 60 },
@@ -69,9 +74,12 @@ const api = Effect.gen(function* stack() {
     },
     compatibility: { date: "2026-12-04", flags: ["nodejs_als"] },
     env:
-      local === undefined
+      ownerKey === undefined
         ? bindings
-        : { ...bindings, DEV_KEY_HASH: yield* Effect.promise(async () => await sha256(Redacted.value(local))) },
+        : {
+            ...bindings,
+            OWNER_KEY_HASH: yield* Effect.promise(async () => await sha256(Redacted.value(ownerKey))),
+          },
   });
 });
 export type Bindings = InferEnv<typeof api>;

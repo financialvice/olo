@@ -16,7 +16,7 @@ declare global {
       durableNamespaces: keyof GlobalProps["mainModule"] & keyof Env;
     }
     interface Env extends Bindings {
-      DEV_KEY_HASH?: string;
+      OWNER_KEY_HASH?: string;
     }
   }
 }
