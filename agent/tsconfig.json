@@ -1,9 +1,0 @@
-{
-  "extends": "../tsconfig.json",
-  "compilerOptions": {
-    "types": ["bun"],
-    "lib": ["esnext"],
-    "resolveJsonModule": true
-  },
-  "include": ["*.ts", "harnesses.json", "../src/wire.ts"]
-}

@@ -1,18 +1,16 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
-const { OLO_URL, OLO_KEY } = process.env;
+import { connection } from "./client.ts";
+
+const { origin, headers } = Effect.runSync(connection);
 const app = Bun.argv[2] ?? "personal";
-if (OLO_URL === undefined || OLO_KEY === undefined || !/^[a-zA-Z0-9_-]{1,64}$/u.test(app)) {
-  throw new Error("Set OLO_URL and OLO_KEY and use a simple app name");
-}
-const origin = new URL(OLO_URL);
-if (origin.protocol !== "https:" && origin.hostname !== "127.0.0.1") throw new Error("HTTPS required");
-const base = `${origin.origin}/openai/${app}`;
+if (!/^[a-zA-Z0-9_-]{1,64}$/u.test(app)) throw new Error("Use a simple app name");
+const base = `${origin}/openai/${app}`;
 const login = async (method: string, body: Record<string, string | number | null | undefined>) =>
   await fetch(`${base}/login`, {
     method,
     redirect: "error",
-    headers: { authorization: `Bearer ${OLO_KEY}`, "content-type": "application/json" },
+    headers: { ...headers, "content-type": "application/json" },
     body: JSON.stringify(body),
   });
 const done = Promise.withResolvers<boolean>();
@@ -25,7 +23,7 @@ const server = Bun.serve({
     if (!authorize || req.method !== "GET" || req.headers.get("host") !== server.url.host) {
       return new Response(null, { status: 404 });
     }
-    if (pathname === "/") return Response.redirect(authorize);
+    if (pathname === "/") return Response.redirect(authorize.href);
     if (pathname !== "/auth/callback" || q.get("state") !== authorize.searchParams.get("state")) {
       return new Response(null, { status: 400 });
     }
@@ -50,7 +48,7 @@ try {
   if (!start.ok) throw new Error(`Olo sign-in unavailable (${start.status})`);
   authorize = new URL(Schema.decodeUnknownSync(Schema.Struct({ url: Schema.String }))(await start.json()).url);
   if (authorize.origin !== "https://auth.openai.com") throw new Error("Unexpected authorization server");
-  process.stdout.write(`Continue with ChatGPT for ${app} at ${server.url}\n`);
+  process.stdout.write(`Continue with ChatGPT for ${app} at ${server.url.href}\n`);
   setTimeout(() => done.resolve(false), 600_000).unref();
   if (!(await done.promise)) throw new Error("ChatGPT sign-in was declined, expired or failed.");
   process.stdout.write(`OpenAI base URL: ${base}/v1\n`);

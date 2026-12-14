@@ -1,4 +1,4 @@
-import { Config, Effect, Predicate, Redacted, Schedule, Stream } from "effect";
+import { Config, Effect, Predicate, Redacted, Schedule, Schema, Stream } from "effect";
 import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import { HttpApiClient } from "effect/http-api";
 
@@ -6,11 +6,13 @@ import { Api } from "../src/api.ts";
 import type { EventQuery } from "../src/api.ts";
 
 export const connection = Effect.gen(function* connect() {
-  const url = yield* Config.URL("OLO_URL");
+  const { url, key } = yield* Config.all({
+    url: Config.URL("OLO_URL"),
+    key: Config.schema(Schema.Redacted(Schema.NonEmptyString), "OLO_KEY"),
+  }).pipe(Effect.mapError(() => "Set OLO_URL and OLO_KEY in .env.local"));
   if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) {
     return yield* Effect.fail("HTTPS required");
   }
-  const key = yield* Config.Redacted("OLO_KEY");
   return { origin: url.origin, headers: { authorization: `Bearer ${Redacted.value(key)}` } };
 });
 export const http = Effect.gen(function* authorizedClient() {

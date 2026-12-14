@@ -9,4 +9,4 @@ should be:
 - agent-optimized (simple, intuitive, powerful API)
 - unopinionated (must enable creative implementations)
 
-[Develop with Effect and Alchemy](./EFFECT.md) · [Example clients](./examples/README.md)
+[Example clients](./examples/)

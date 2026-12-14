@@ -1,8 +1,0 @@
-{
-  "extends": "../tsconfig.json",
-  "compilerOptions": {
-    "types": ["bun"],
-    "lib": ["esnext", "dom", "dom.iterable"]
-  },
-  "include": ["effect-ui", "serve.ts", "lifecycle.ts", "council.ts", "openai-login.ts"]
-}

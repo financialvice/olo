@@ -9,6 +9,7 @@ export default defineConfig({
   ignorePatterns: core.ignorePatterns,
   options: { typeAware: true },
   rules: {
+    "landmines/package-scripts": ["warn", { names: ["olo"] }],
     "landmines/padding-between-statements": "off",
     curly: ["error", "multi-line"],
     "max-classes-per-file": "off",

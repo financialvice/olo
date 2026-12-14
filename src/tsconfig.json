@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "types": ["@cloudflare/workers-types"] },
+  "include": [".", "../alchemy.run.ts", "../node_modules/@types/node/async_hooks.d.ts"]
+}

@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": ["bun"], "lib": ["esnext"], "resolveJsonModule": true },
+  "include": ["agent", "docs", "examples", "reylo"],
+  "exclude": ["**/dist", "examples/effect-ui"]
+}

@@ -9,11 +9,12 @@
     "./otel": "./src/otel.ts"
   },
   "scripts": {
+    "olo": "examples/cli/olo.ts",
     "build": "bun run typegen && bun docs && bun build agent/install.ts --target=bun --outdir=agent/dist && bun build agent/state.ts --target=bun --minify --outfile=agent/dist/state.txt && bun build agent/agent.ts --target=bun --outfile=agent/dist/agent.txt",
     "deploy": "bun run build && CLOUDFLARE_API_TOKEN=\"${CLOUDFLARE_API_TOKEN:-$(wrangler auth token --json | jq -r .token)}\" alchemy deploy --stage prod",
     "format": "oxfmt && oxlint --fix",
     "lint": "bun run typegen && reylo lint src/queries && oxfmt --check && oxlint --deny-warnings",
-    "typecheck": "bun run build && tsc -p . && tsc -p agent && tsc -p docs && tsc -p reylo",
+    "typecheck": "bun run build && tsc -b",
     "dev": "bun run build && ALCHEMY_WORKERD_PATH=\"$PWD/node_modules/.bin/workerd\" alchemy dev",
     "preview": "bun docs --serve",
     "typegen": "reylo migrate deploy && reylo generate typescript src/queries --out reylo/dist/queries.ts && bun ./reylo/ && bun ./agent/generate"
