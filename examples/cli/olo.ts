@@ -26,6 +26,7 @@ import { ChildProcess } from "effect/process";
 import { Socket } from "effect/socket";
 
 import { host as serve } from "../../agent/host.ts";
+import { install } from "../../agent/install.ts";
 import { Api, CodexLogin, HarnessName, Msg, NewThread, Reference } from "../../src/api.ts";
 import { CliOutput } from "../../src/wire.ts";
 import type { CliInput, CliStart } from "../../src/wire.ts";
@@ -116,22 +117,37 @@ const profiles = Schema.decodeUnknownOption(
     })
   )
 );
-const browserLogin = Effect.fnUntraced(function* browserLogin(service: "archil" | "e2b") {
-  const e2b = service === "e2b";
-  const installed = Bun.which(service);
-  const cmd = installed ?? Bun.which("npx");
-  if (cmd === null) return;
-  const pkg = e2b ? "@e2b/cli@2.23.0" : "archil@0.2.7";
-  const message = `Sign in with ${e2b ? "E2B" : "Archil"} in your browser${installed === null ? ` using npx ${pkg}` : ""}?`;
-  if (!(yield* Prompt.Confirm({ message }))) return;
-  const args = [...(installed === null ? ["--yes", pkg] : []), ...(e2b ? ["auth", "login"] : ["login"])];
+const signIn = Effect.fnUntraced(function* signIn(
+  name: string,
+  cmd: string,
+  args: Array<string>,
+  extra: Record<string, string | undefined> = {}
+) {
+  const { PATH, HOME, TERM, LANG, TMPDIR } = process.env;
   const child = yield* ChildProcess.make(cmd, args, {
     cwd: homedir(),
+    env: { PATH, HOME, TERM, LANG, TMPDIR, ...extra },
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
   });
-  if ((yield* child.exitCode) !== 0) yield* Effect.fail(`${service} sign-in failed`);
+  const code = yield* child.exitCode;
+  if (code !== 0) yield* Effect.fail(`${name} sign-in exited with code ${code}`);
+});
+const browserLogin = Effect.fnUntraced(function* browserLogin(service: "archil" | "e2b") {
+  const e2b = service === "e2b";
+  const installed = Bun.which(service);
+  const pkg = e2b ? "@e2b/cli@2.23.0" : "archil@0.2.7";
+  const message = `Sign in with ${e2b ? "E2B" : "Archil"} in your browser${installed === null ? ` using ${pkg}` : ""}?`;
+  if (!(yield* Prompt.Confirm({ message }))) return;
+  const args = installed === null ? ["x", "--bun", "--yes", "--package", pkg, service] : [];
+  const { ARCHIL_DISK_CONFIG_DIR, ARCHIL_PROFILE, ARCHIL_REGION, XDG_CONFIG_HOME } = process.env;
+  yield* signIn(service, installed ?? process.execPath, [...args, ...(e2b ? ["auth", "login"] : ["login"])], {
+    ARCHIL_DISK_CONFIG_DIR,
+    ARCHIL_PROFILE,
+    ARCHIL_REGION,
+    XDG_CONFIG_HOME,
+  });
 });
 const archilHome =
   process.env.ARCHIL_DISK_CONFIG_DIR ??
@@ -228,6 +244,11 @@ const connect = Command.make(
           default: setup ? "" : (process.env.OLO_INSTALL_URL ?? ""),
         })).trim()
     );
+    if (provided === undefined) {
+      yield* Console.error(
+        "Use your owner key or a key from POST /keys. Either gives full access to your Olo account."
+      );
+    }
     const key = provided ?? Redacted.value(yield* Prompt.Hidden({ message: `Olo key for ${origin}` })).trim();
     const config = ConfigProvider.fromEnvRecord({ OLO_URL: origin, OLO_KEY: key });
     yield* client.pipe(
@@ -244,21 +265,16 @@ const connect = Command.make(
 ).pipe(Command.withDescription("Save your Olo URL and key, deploy on Cloudflare, or link Archil or E2B"));
 
 const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName) {
-  const signIn = Effect.fnUntraced(function* signIn(args: Array<string>, env: Record<string, string> = {}) {
-    const { PATH, HOME, TERM, LANG, TMPDIR } = process.env;
-    const child = yield* ChildProcess.make(harness, args, {
-      env: { PATH, HOME, TERM, LANG, TMPDIR, ...env },
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-    const code = yield* child.exitCode;
-    if (code !== 0) yield* Effect.fail(`${harness} sign-in exited with code ${code}`);
+  const run = Effect.fnUntraced(function* run(args: Array<string>, env?: Record<string, string>) {
+    const native = Bun.which(harness);
+    if (native === null) yield* Console.error(`Using Olo's copy of ${harness}. The first run downloads it.`);
+    const path = native ?? `${yield* install(harness)}/${harness}`;
+    yield* signIn(harness, path, args, env);
   });
   if (harness === "claude") {
     let token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
     if (token === undefined || token === "") {
-      yield* signIn(["setup-token"]);
+      yield* run(["setup-token"]);
       token = Redacted.value(yield* Prompt.Hidden({ message: "Paste the Claude setup token" }));
     }
     if (!token.trim()) return yield* Effect.fail("Empty Claude setup token");
@@ -267,13 +283,13 @@ const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName
   const fs = yield* FileSystem.FileSystem;
   const home = yield* fs.makeTempDirectoryScoped();
   if (harness === "codex") {
-    yield* signIn(["-c", 'cli_auth_credentials_store="file"', "login"], { CODEX_HOME: home });
+    yield* run(["-c", 'cli_auth_credentials_store="file"', "login"], { CODEX_HOME: home });
     const auth = yield* fs.readFileString(`${home}/auth.json`);
     return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(CodexLogin))(auth).pipe(
       Effect.mapError(() => "Expected a ChatGPT sign-in")
     );
   }
-  yield* signIn(["login", "--no-browser"], { HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" });
+  yield* run(["login", "--no-browser"], { HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" });
   const path = ".gemini/antigravity-cli/antigravity-oauth-token";
   const file = yield* fs.readFileString(`${home}/${path}`);
   const auth = Schema.Struct({ token: Schema.Struct({ refresh_token: Schema.NonEmptyString }) });
@@ -285,15 +301,17 @@ const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName
 const login = Command.make(
   "login",
   { harness: provider },
-  Effect.fn(function* signIn({ harness }) {
+  Effect.fn(function* loginAccount({ harness }) {
     const { accounts } = yield* client;
     const name = Option.getOrElse((yield* root).account, () => harness);
+    yield* accounts.list();
+    yield* Console.error(`This saves the ${name} login on ${(yield* connection).origin}.`);
     if (harness !== "codex") yield* Console.error(`Verifying ${name} will use one short cloud turn.`);
     const payload = yield* credentials(harness);
     const result = yield* accounts.put({ params: { name }, payload, query: { verify: "true" } });
     yield* Console.log(JSON.stringify(result));
   })
-).pipe(Command.withDescription("Sign in with a provider"));
+).pipe(Command.withDescription("Save a Codex, Claude Code or Antigravity login on your Olo server"));
 
 const { stdin, stdout, stderr } = process;
 const size = () => ({ cols: stdout.columns || 80, rows: stdout.rows || 24 });

@@ -19,7 +19,7 @@ export const connection = Effect.gen(function* connect() {
   const { url, key } = yield* Config.all({
     url: Config.String("OLO_URL"),
     key: Config.schema(Schema.Redacted(Schema.NonEmptyString), "OLO_KEY"),
-  }).pipe(Effect.mapError(() => "Set OLO_URL and OLO_KEY"));
+  }).pipe(Effect.mapError(() => "Set OLO_URL and OLO_KEY, or run olo connect for the CLI"));
   return { origin: yield* server(url), headers: { authorization: `Bearer ${Redacted.value(key)}` } };
 });
 export const http = Effect.gen(function* authorizedClient() {
