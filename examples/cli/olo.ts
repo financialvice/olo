@@ -27,7 +27,7 @@ import { Socket } from "effect/socket";
 
 import { host as serve } from "../../agent/host.ts";
 import { install } from "../../agent/install.ts";
-import { Api, CodexLogin, HarnessName, Msg, NewThread, Reference } from "../../src/api.ts";
+import { Api, CodexLogin, HarnessName, Msg, NewThread, Reference, Unauthorized } from "../../src/api.ts";
 import { CliOutput } from "../../src/wire.ts";
 import type { CliInput, CliStart } from "../../src/wire.ts";
 import { client, connection, http, pages, server } from "../client.ts";
@@ -246,7 +246,7 @@ const connect = Command.make(
     );
     if (provided === undefined) {
       yield* Console.error(
-        "Use your owner key or a key from POST /keys. Either gives full access to your Olo account."
+        "Use the OLO_OWNER_KEY you set at deployment or an app key from POST /keys. Both give full account access."
       );
     }
     const key = provided ?? Redacted.value(yield* Prompt.Hidden({ message: `Olo key for ${origin}` })).trim();
@@ -262,7 +262,21 @@ const connect = Command.make(
     yield* fs.rename(temp, saved);
     return yield* Console.log(`Connected to ${origin}`);
   })
-).pipe(Command.withDescription("Save your Olo URL and key, deploy on Cloudflare, or link Archil or E2B"));
+).pipe(
+  Command.withDescription("Connect to Olo, deploy on Cloudflare, or link Archil or E2B"),
+  Command.withExamples([
+    {
+      command: "olo connect",
+      description: "Save a server URL and key. Scripts can set OLO_URL and OLO_KEY.",
+    },
+    {
+      command: "olo connect cloudflare",
+      description: "Deploy Olo in your Cloudflare account. Set OLO_OWNER_KEY during setup.",
+    },
+    { command: "olo connect e2b", description: "Link E2B to your Olo account." },
+    { command: "olo connect archil", description: "Link Archil to your Olo account." },
+  ])
+);
 
 const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName) {
   const run = Effect.fnUntraced(function* run(args: Array<string>, env?: Record<string, string>) {
@@ -391,6 +405,7 @@ const scope = {
 };
 const promptText = Argument.String("text");
 const describe = (error: unknown) => {
+  if (Schema.is(Unauthorized)(error)) return "Invalid Olo key. Check OLO_URL and OLO_KEY or run olo connect.";
   const details = typeof error === "object" && error !== null && "error" in error ? error.error : String(error);
   return Socket.isSocketError(error) ? error.reason.message : String(details);
 };
