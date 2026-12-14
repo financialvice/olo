@@ -44,11 +44,12 @@ import {
 } from "./api.ts";
 import type { Exec } from "./api.ts";
 import { hostSettings, unknownResult } from "./host.ts";
+import installer from "./install.txt";
 import { annotate, observe, requestDetails, report } from "./observability.ts";
 import { resource } from "./openai.ts";
 import { publish } from "./storage.ts";
 import type { Attachment } from "./users.ts";
-import { attempt, scoped, sha256, transient } from "./util.ts";
+import { attempt, quote, scoped, sha256, transient } from "./util.ts";
 
 export { OpenAI } from "./openai.ts";
 export { Account } from "./accounts.ts";
@@ -58,19 +59,6 @@ export { Intercept, Host } from "./host.ts";
 
 const config = env.ACCESS;
 const certs = config && createRemoteJWKSet(new URL("/cdn-cgi/access/certs", config.issuer));
-const install = (origin: string) => `set -eu
-: "\${OLO_PAIR:?set OLO_PAIR}"
-export OLO_PAIR
-d="$HOME/.olo"
-command -v bun >/dev/null || { curl -fsSL https://bun.sh/install | bash >&2; PATH="$HOME/.bun/bin:$PATH"; }
-umask 077
-mkdir -p "$d"
-while true; do
-curl -fsSL -H "authorization: Bearer $OLO_PAIR" "${origin}/agent.js" -o "$d/agent.js"
-bun "$d/agent.js" "${origin.replace(/^http/u, "ws")}/connect" "$d" && exit 0 || { [ "$?" = 75 ] || exit 1; }
-done
-`;
-
 const invalid = (error: string) => Invalid.make({ error });
 const unauthorized = Unauthorized.make({ error: "unauthorized" });
 const internal = (cause: unknown) => {
@@ -166,7 +154,7 @@ const origin = HttpServerRequest.HttpServerRequest.pipe(Effect.map((r) => new UR
 const system = HttpApiBuilder.group(Api, "system", (h) =>
   h.handleAll({
     health: () => Effect.succeed({ service: "olo" as const }),
-    install: () => origin.pipe(Effect.map(install)),
+    install: () => origin.pipe(Effect.map((url) => `url=${quote(url)}\n${installer}`)),
   })
 );
 

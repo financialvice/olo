@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { BunRuntime, BunServices, BunSocket } from "@effect/platform-bun";
 import {
+  Config,
   Console,
   Context,
   Effect,
@@ -20,6 +21,7 @@ import { HttpApiClient, OpenApi } from "effect/http-api";
 import { ChildProcess } from "effect/process";
 import { Socket } from "effect/socket";
 
+import { host as serve } from "../../agent/host.ts";
 import { Api, CodexLogin, HarnessName, Msg, NewThread, Reference } from "../../src/api.ts";
 import { CliOutput } from "../../src/wire.ts";
 import type { CliInput, CliStart } from "../../src/wire.ts";
@@ -242,6 +244,12 @@ const olo = root.pipe(
       ).pipe(Command.withDescription(`Run ${name} with all following arguments`))
     ),
     login,
+    Command.make("serve", {}, () =>
+      Config.all({ url: Config.URL("OLO_URL"), pair: Config.Redacted("OLO_PAIR") }).pipe(
+        Effect.mapError(() => "Set OLO_URL and OLO_PAIR to run a paired host."),
+        Effect.flatMap(({ url, pair }) => serve({ url: url.origin, pair: Redacted.value(pair) }))
+      )
+    ).pipe(Command.withDescription("Run this machine as a host with OLO_PAIR (allows remote commands)")),
     Command.make("accounts", {}, () => json((api) => api.accounts.list())).pipe(
       Command.withDescription("List accounts and models")
     ),

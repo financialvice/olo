@@ -1,6 +1,7 @@
 import { readdirSync, rmSync } from "node:fs";
 
 const { dir } = import.meta;
+const origin = "https://olo.clad-health.workers.dev";
 const marks = new Bun.Glob("marks/{*.svg,*.woff2,OFL.txt}");
 const assets = new Map<string, string>();
 for (const file of ["style.css", "olo.svg", "allo.woff2", "OFL.txt", ...marks.scanSync(dir)]) {
@@ -78,7 +79,11 @@ const site = async () => {
     const label = page.title.replaceAll(/[[\]\\]/gu, String.raw`\$&`);
     links.push(`- [${label}](${page.path}index.md)`);
   }
-  links.push("- [OpenAPI](/openapi.json)", "- [POST /feedback](/openapi.json#/paths/~1feedback/post)");
+  links.push(
+    `- [\`curl -fsSL ${origin}/install | bash\`](/install)`,
+    "- [OpenAPI](/openapi.json)",
+    "- [POST /feedback](/openapi.json#/paths/~1feedback/post)"
+  );
   pages.set("/llms.txt", `# olo\n\n> ${home.title}\n\n## Docs\n\n${links.join("\n")}\n`);
   return pages;
 };
@@ -89,7 +94,7 @@ if (Bun.argv.includes("--serve")) {
     port: 4141,
     async fetch(request) {
       const { pathname } = new URL(request.url);
-      if (pathname === "/openapi.json") return Response.redirect("https://olo.clad-health.workers.dev/openapi.json");
+      if (pathname === "/openapi.json" || pathname === "/install") return Response.redirect(origin + pathname);
       if (pathname === "/docs") return Response.redirect("/docs/");
       const path = pathname.endsWith("/") ? `${pathname}index.html` : pathname;
       const asset = assets.get(path);

@@ -1,0 +1,50 @@
+set -eu
+(
+  case "$url" in *[!a-zA-Z0-9.:/-]*) echo "Invalid Olo URL" >&2; exit 1;; esac
+  umask 077
+  d="$HOME/.olo"
+  bin="$HOME/.local/bin"
+  mkdir -p "$d" "$bin"
+  if [ -e "$bin/olo" ] && ! grep -q '^# Installed by olo$' "$bin/olo"; then
+    echo "Already installed at $bin/olo. Move it before installing." >&2
+    exit 1
+  fi
+  tmp=$(mktemp -d "$d/install.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsS "$url/olo.js" -o "$tmp/olo.js"
+  bun=1.4.5
+  if [ ! -x "$d/bun-$bun" ]; then
+    os=$(uname -s | tr '[:upper:]' '[:lower:]')
+    arch=$(uname -m)
+    case "$arch" in arm64) arch=aarch64;; x86_64) arch=x64;; esac
+    target="$os-$arch"
+    if [ -f /etc/alpine-release ]; then target="$target-musl"; fi
+    case "$target" in
+      darwin-aarch64)       sha=88c398ee13212e8b189119a2bddc7d240ae4f1252c1d0ae2ac1fd44c921fdcb1;;
+      darwin-x64)           sha=406b8f14f1fd0d528167714df9fe821107ee684e0a2ce2aaac780f7f76e9a551;;
+      linux-aarch64)        sha=c3cd56594c9d5d025df87f77c68ad4699a49b52551f0f3232be6f727533fe08c;;
+      linux-aarch64-musl)   sha=757b29290cccdd98b0ddf66f765f7371b8696c00cf450b982b35fe004dc82069;;
+      linux-x64)            sha=0c72edca57b0cbf0a07a242daf0ea8ea96711827f042b80a1c383ce1cc51c771;;
+      linux-x64-musl)       sha=beb11dbdccf65946d08857ee5f68a0bdeac1dd33e9432c753d4f2b038cdee806;;
+      *) echo "Unsupported platform: $target" >&2; exit 1;;
+    esac
+    curl -fsS "https://registry.npmjs.org/@oven/bun-$target/-/bun-$target-$bun.tgz" -o "$tmp/bun.tgz"
+    if [ "$os" = darwin ]; then set -- shasum -a 256; else set -- sha256sum; fi
+    printf '%s  %s\n' "$sha" "$tmp/bun.tgz" | "$@" -c - >/dev/null
+    tar xzOf "$tmp/bun.tgz" package/bin/bun > "$tmp/bun"
+    chmod 700 "$tmp/bun"
+    mv "$tmp/bun" "$d/bun-$bun"
+  fi
+  cat >"$tmp/olo" <<EOF
+#!/bin/sh
+# Installed by olo
+export OLO_URL="\${OLO_URL:-$url}"
+exec "\$HOME/.olo/bun-$bun" --no-env-file --no-install --config=/dev/null "\$HOME/.olo/olo.js" "\$@"
+EOF
+  chmod 700 "$tmp/olo"
+  "$d/bun-$bun" --no-env-file --no-install --config=/dev/null "$tmp/olo.js" --version
+  mv "$tmp/olo.js" "$d/olo.js"
+  mv "$tmp/olo" "$bin/olo"
+  case ":$PATH:" in *":$bin:"*) ;; *) echo "export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
+  echo 'Run olo --help'
+)

@@ -805,7 +805,7 @@ const System = HttpApiGroup.make("system")
     ),
     Endpoint.get("install", "/install", {
       success: Schema.String.pipe(HttpApiSchema.asText({ contentType: "text/x-sh" })),
-    }).annotate(OpenApi.Summary, "Download the host startup script. Set OLO_PAIR to the pairing key.")
+    }).annotate(OpenApi.Summary, 'Install the CLI and host server with curl -fsSL "$OLO_URL/install" | bash')
   );
 
 export const Api = HttpApi.make("olo")

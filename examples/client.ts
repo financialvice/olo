@@ -9,7 +9,7 @@ export const connection = Effect.gen(function* connect() {
   const { url, key } = yield* Config.all({
     url: Config.URL("OLO_URL"),
     key: Config.schema(Schema.Redacted(Schema.NonEmptyString), "OLO_KEY"),
-  }).pipe(Effect.mapError(() => "Set OLO_URL and OLO_KEY in .env.local"));
+  }).pipe(Effect.mapError(() => "Set OLO_URL and OLO_KEY"));
   if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) {
     return yield* Effect.fail("HTTPS required");
   }

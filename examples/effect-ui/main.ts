@@ -187,7 +187,10 @@ const HostPage = Html.component({
             .children(h.code(h.span.class("secret").children(key)), " ", button(h, "Copy", HostMsg.Copy())),
         offline &&
           key !== null &&
-          h.details(h.summary("Terminal setup"), h.code(`curl -fsSL "$OLO_URL/install" | OLO_PAIR="$PAIRING_KEY" sh`)),
+          h.details(
+            h.summary("Terminal setup"),
+            h.code(`curl -fsSL "$OLO_URL/install" | bash\nOLO_PAIR="$PAIRING_KEY" olo serve`)
+          ),
         h.p(link(h, AppRoute.NewThread.href({ search: { host: id } }), "New thread here")),
       ]
     );

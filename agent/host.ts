@@ -51,19 +51,22 @@ export const host = Effect.fn("Host.run")(function* run({
     const child = yield* Effect.acquireRelease(
       Effect.try({
         try: () =>
-          Bun.spawn([process.execPath, script, socket.href, root], {
-            env: {
-              HOME: homedir(),
-              PATH: process.env.PATH,
-              USER: process.env.USER,
-              SHELL: process.env.SHELL,
-              OLO_PAIR: pair,
-              OLO_PARENT: String(process.pid),
-            },
-            stdin: "ignore",
-            stdout: "inherit",
-            stderr: "inherit",
-          }),
+          Bun.spawn(
+            [process.execPath, "--no-env-file", "--no-install", "--config=/dev/null", script, socket.href, root],
+            {
+              env: {
+                HOME: homedir(),
+                PATH: process.env.PATH,
+                USER: process.env.USER,
+                SHELL: process.env.SHELL,
+                OLO_PAIR: pair,
+                OLO_PARENT: String(process.pid),
+              },
+              stdin: "ignore",
+              stdout: "inherit",
+              stderr: "inherit",
+            }
+          ),
         catch: (cause) => new HostError({ message: String(cause) }),
       }),
       (p) =>
