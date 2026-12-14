@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 55 28" fill="none" stroke="#1d1c18" stroke-width="6">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 55 28" fill="none" stroke="#151514" stroke-width="6">
+  <style>@media (prefers-color-scheme: dark) { svg { stroke: #ffbe45 } }</style>
   <circle cx="10.5" cy="17" r="7.5"/>
   <path d="M27.5 3v21" stroke-linecap="round"/>
   <circle cx="44.5" cy="17" r="7.5"/>
