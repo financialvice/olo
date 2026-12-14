@@ -106,14 +106,28 @@ const idleTimeout = Schema.String.check(
   description: "Sleep idle compute, e.g. 5 minutes or infinity. Threads resume on demand.",
   default: DEFAULT_IDLE,
 });
-const compute = Schema.Literals(["cloudflare", "e2b", "daytona"]);
+const providers = ["archil", "e2b", "daytona"] as const;
+const provider = Schema.Literals(providers);
+const compute = Schema.Literals(["cloudflare", ...providers]);
+const credential = Schema.Struct({
+  apiKey: Schema.NonEmptyString,
+  region: optional(Schema.NonEmptyString.annotate({ description: "Archil key region. Defaults to aws-us-east-1." })),
+});
+export type ProviderKey = typeof credential.Type;
 const settings = {
   compute: optional(compute),
   setup: optional(
     Schema.NonEmptyString.annotate({ description: "Shell command run on each new machine before restoring /work." })
   ),
   image: optional(
-    Schema.NonEmptyString.annotate({ description: "Cloudflare image binding, E2B template or Daytona snapshot." })
+    Schema.NonEmptyString.annotate({
+      description: "Cloudflare binding, Archil OCI image, E2B template or Daytona snapshot.",
+    })
+  ),
+  mount: optional(
+    Schema.Struct({ disk: Schema.NonEmptyString, path: optional(FilePath) }).annotate({
+      description: "Mount an existing Archil disk ID or subdirectory at /data. Separate from /work.",
+    })
   ),
   idleTimeout: optional(idleTimeout),
 };
@@ -348,7 +362,10 @@ const keyId = pathId("Public ID from the key list.");
 const hostId = pathId("Host ID returned by host or thread creation.");
 const threadId = pathId("Thread ID returned by thread creation.");
 const Keys = HttpApiGroup.make("keys")
-  .annotate(OpenApi.Description, "Bearer keys grant full access, including shell commands on paired hosts.")
+  .annotate(
+    OpenApi.Description,
+    "Each bearer key gives full access to the same Olo user, including creating keys and running shell commands."
+  )
   .add(
     Endpoint.get("list", "/keys", { success: Schema.Array(Key) }).annotate(
       OpenApi.Summary,
@@ -360,7 +377,7 @@ const Keys = HttpApiGroup.make("keys")
     }).annotate(OpenApi.Summary, "Mint a key and reveal its secret once"),
     Endpoint.delete("revoke", "/keys/:id", { params: keyId, success: ok }).annotate(
       OpenApi.Summary,
-      "Revoke a key immediately"
+      "Revoke this key only"
     )
   );
 const name = { name: Reference.annotate({ description: "Account name, e.g. codex." }) };
@@ -507,12 +524,12 @@ const Environments = HttpApiGroup.make("environments")
       "Remove settings and keep files"
     ),
     Endpoint.put("connect", "/providers/:provider", {
-      params: { provider: Schema.Literals(["e2b", "daytona"]) },
-      payload: Schema.Struct({ apiKey: Schema.NonEmptyString }),
+      params: { provider },
+      payload: credential,
       success: ok,
     }).annotate(OpenApi.Summary, "Set a private compute API key"),
     Endpoint.delete("disconnect", "/providers/:provider", {
-      params: { provider: Schema.Literals(["e2b", "daytona"]) },
+      params: { provider },
       success: ok,
     }).annotate(OpenApi.Summary, "Remove a compute key after releasing its hosts")
   );

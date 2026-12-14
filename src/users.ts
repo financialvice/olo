@@ -1,9 +1,10 @@
+import { REGIONS } from "@distilled.cloud/archil/Credentials";
 import { DurableObject } from "cloudflare:workers";
 import { Effect, Request, RequestResolver, Schema } from "effect";
 
 import { indexThread, listThreads } from "../reylo/dist/queries.ts";
 import { Conflict, DEFAULT_IDLE, Invalid, Missing, ThreadSummary } from "./api.ts";
-import type { Environment, EventQuery, FeedbackItem, Host, ListThreads, RecordedEvent } from "./api.ts";
+import type { Environment, EventQuery, FeedbackItem, Host, ListThreads, ProviderKey, RecordedEvent } from "./api.ts";
 import { Journal } from "./events.ts";
 import { sha256 } from "./util.ts";
 
@@ -47,6 +48,7 @@ export class User extends DurableObject {
   }
 
   setEnvironment(name: string, settings: Environment | null) {
+    if (settings?.mount && settings.compute !== "archil") throw new Invalid({ error: "Mounts require Archil compute" });
     const key = `env:${name}`;
     if (settings === null) this.kv.delete(key);
     else this.kv.put(key, settings);
@@ -66,8 +68,11 @@ export class User extends DurableObject {
     return { ...settings, compute, environment, idleTimeout };
   }
 
-  provider(name: string, key?: string | null) {
+  provider(name: string, key?: ProviderKey | null) {
     const field = `provider:${name}`;
+    if (key?.region !== undefined && (name !== "archil" || !Object.hasOwn(REGIONS, key.region))) {
+      throw new Invalid({ error: `Only Archil takes a region. Choose ${Object.keys(REGIONS).join(", ")}.` });
+    }
     if (key !== undefined) {
       if ([...this.kv.list<string>({ prefix: "using:" })].some(([, v]) => v === name)) {
         throw new Conflict({ error: "provider in use" });
@@ -75,7 +80,8 @@ export class User extends DurableObject {
       if (key === null) this.kv.delete(field);
       else this.kv.put(field, key);
     }
-    return this.kv.get<string>(field);
+    const value = this.kv.get<ProviderKey | string>(field);
+    return typeof value === "string" ? { apiKey: value } : value;
   }
 
   mount(id: string, path: string, compute: string) {

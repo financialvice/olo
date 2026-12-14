@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { homedir } from "node:os";
 
+import { controlPlaneUrl, DEFAULT_REGION } from "@distilled.cloud/archil/Credentials";
 import { BunRuntime, BunServices, BunSocket } from "@effect/platform-bun";
 import {
   Config,
@@ -99,49 +100,121 @@ const defaults = ConfigProvider.layerAdd(
     return ConfigProvider.fromEnvRecord({ OLO_URL: OLO_INSTALL_URL });
   })
 );
+const project = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      projectName: Schema.NonEmptyString,
+      projectApiKey: Schema.NonEmptyString,
+    })
+  )
+);
+const profiles = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      currentProfile: Schema.optional(Schema.String),
+      profiles: Schema.Record(Schema.String, Schema.Struct({ region: Schema.NonEmptyString })),
+    })
+  )
+);
+const browserLogin = Effect.fnUntraced(function* browserLogin(service: "archil" | "e2b") {
+  const e2b = service === "e2b";
+  const installed = Bun.which(service);
+  const cmd = installed ?? Bun.which("npx");
+  if (cmd === null) return;
+  const pkg = e2b ? "@e2b/cli@2.23.0" : "archil@0.2.7";
+  const message = `Sign in with ${e2b ? "E2B" : "Archil"} in your browser${installed === null ? ` using npx ${pkg}` : ""}?`;
+  if (!(yield* Prompt.Confirm({ message }))) return;
+  const args = [...(installed === null ? ["--yes", pkg] : []), ...(e2b ? ["auth", "login"] : ["login"])];
+  const child = yield* ChildProcess.make(cmd, args, {
+    cwd: homedir(),
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if ((yield* child.exitCode) !== 0) yield* Effect.fail(`${service} sign-in failed`);
+});
+const archilHome =
+  process.env.ARCHIL_DISK_CONFIG_DIR ??
+  (process.platform === "darwin"
+    ? `${homedir()}/Library/Application Support/Archil/disk`
+    : `${process.env.XDG_CONFIG_HOME ?? `${homedir()}/.config`}/archil/disk`);
+const providerLogin = Effect.fnUntraced(function* providerLogin(service: "e2b" | "archil", origin: string) {
+  const e2b = service === "e2b";
+  const { ARCHIL_REGION, ARCHIL_PROFILE, ARCHIL_API_KEY, E2B_API_KEY } = process.env;
+  const supplied = e2b ? E2B_API_KEY : ARCHIL_API_KEY;
+  if (supplied !== undefined) return { apiKey: supplied, region: e2b ? undefined : ARCHIL_REGION };
+  const fs = yield* FileSystem.FileSystem;
+  const file = `${e2b ? `${homedir()}/.e2b` : archilHome}/config.json`;
+  if (!(yield* fs.exists(file))) yield* browserLogin(service);
+  const text = yield* fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+  if (e2b) {
+    const profile = Option.getOrUndefined(project(text));
+    if (profile) {
+      const message = `Connect E2B project ${profile.projectName} to ${origin}? This shares its project key.`;
+      if (!(yield* Prompt.Confirm({ message }))) return false;
+      return { apiKey: profile.projectApiKey, region: undefined };
+    }
+  } else {
+    const config = Option.getOrUndefined(profiles(text));
+    const id = ARCHIL_PROFILE ?? config?.currentProfile;
+    if (id !== undefined && config?.profiles[id]) {
+      const region = ARCHIL_REGION ?? config.profiles[id].region;
+      const message = `Connect Archil profile ${id} (${region}) to ${origin}? This shares its API key.`;
+      if (!(yield* Prompt.Confirm({ message }))) return false;
+      const path = `${archilHome}/credentials/${encodeURIComponent(id)}.key`;
+      if ((yield* fs.stat(path)).mode % 0o100 !== 0) return yield* Effect.fail("Archil key file must be private");
+      return { apiKey: (yield* fs.readFileString(path)).trim(), region };
+    }
+  }
+  const message = `${e2b ? "E2B project" : "Archil API"} key for ${origin}`;
+  const apiKey = Redacted.value(yield* Prompt.Hidden({ message })).trim();
+  const region = e2b
+    ? undefined
+    : (ARCHIL_REGION ?? (yield* Prompt.String({ message: "Archil region", default: DEFAULT_REGION })));
+  return { apiKey, region };
+});
+const computeKey = Effect.fnUntraced(function* computeKey(service: "archil" | "e2b", origin: string) {
+  const login = yield* providerLogin(service, origin);
+  if (login === false) return false;
+  const e2b = service === "e2b";
+  const name = e2b ? "E2B" : "Archil";
+  const base = controlPlaneUrl(login.region ?? DEFAULT_REGION);
+  if (typeof base !== "string") return yield* Effect.fail("Unknown Archil region");
+  const check = yield* HttpClient.get(e2b ? "https://api.e2b.dev/sandboxes" : `${base}/api/sandboxes`, {
+    headers: e2b ? { "X-API-Key": login.apiKey } : { Authorization: login.apiKey },
+  }).pipe(
+    Effect.timeout("10 seconds"),
+    Effect.mapError(() => `Could not reach ${name}`)
+  );
+  if (check.status !== 200) return yield* Effect.fail(`${name} key check failed (HTTP ${check.status})`);
+  return login.region === undefined ? { apiKey: login.apiKey } : login;
+});
 const connect = Command.make(
   "connect",
-  { service: Argument.Literals("service", ["cloudflare", "e2b"]).pipe(Argument.withDefault(undefined)) },
+  { service: Argument.Literals("service", ["cloudflare", "archil", "e2b"]).pipe(Argument.withDefault(undefined)) },
   Effect.fn(function* connect({ service }) {
     const fs = yield* FileSystem.FileSystem;
-    if (service === "e2b") {
+    if (service === "e2b" || service === "archil") {
       const { origin } = yield* connection;
       const { environments } = yield* client;
-      let apiKey = process.env.E2B_API_KEY;
-      if (apiKey === undefined) {
-        const project = `${homedir()}/.e2b/config.json`;
-        if (yield* fs.exists(project)) {
-          const read = Schema.decodeUnknownEffect(
-            Schema.fromJsonString(
-              Schema.Struct({ projectName: Schema.NonEmptyString, projectApiKey: Schema.NonEmptyString })
-            )
-          );
-          const profile = yield* read(yield* fs.readFileString(project)).pipe(Effect.option);
-          if (Option.isSome(profile)) {
-            const message = `Connect E2B project ${profile.value.projectName} to ${origin}?`;
-            if (!(yield* Prompt.Confirm({ message }))) return yield* Console.log("Cancelled");
-            apiKey = profile.value.projectApiKey;
-          }
-        }
-        apiKey ??= Redacted.value(yield* Prompt.Hidden({ message: `E2B project key for ${origin}` })).trim();
+      const existing = (yield* environments.list()).find((e) => e.name === service);
+      if (existing && existing.compute !== service) {
+        return yield* Effect.fail(`Environment ${service} already uses another provider`);
       }
-      const check = yield* HttpClient.get("https://api.e2b.dev/sandboxes", { headers: { "X-API-Key": apiKey } }).pipe(
-        Effect.timeout("10 seconds"),
-        Effect.mapError(() => "Could not reach E2B")
+      const payload = yield* computeKey(service, origin);
+      if (payload === false) return yield* Console.log("Cancelled");
+      yield* environments.connect({ params: { provider: service }, payload });
+      if (!existing) yield* environments.put({ params: { name: service }, payload: { compute: service } });
+      return yield* Console.log(
+        `Connected ${service === "archil" ? "Archil" : "E2B"} to ${origin}. Run olo host --environment ${service}`
       );
-      if (check.status !== 200) return yield* Effect.fail(`E2B key check failed (HTTP ${check.status})`);
-      yield* environments.connect({ params: { provider: service }, payload: { apiKey } });
-      if (!(yield* environments.list()).some((e) => e.name === service)) {
-        yield* environments.put({ params: { name: service }, payload: { compute: service } });
-      }
-      return yield* Console.log(`Connected E2B to ${origin}. Run olo host --environment e2b`);
     }
     const setup = service === "cloudflare";
     if (setup) {
       yield* Console.error(
         "Deploy in your account at https://deploy.workers.cloudflare.com/?url=https://github.com/financialvice/olo"
       );
-      yield* Console.error("Set OLO_OWNER_KEY to a random secret (openssl rand -hex 32).");
+      yield* Console.error("Set OLO_OWNER_KEY to a random password (openssl rand -hex 32). Keep it for the next step.");
     }
     const provided = setup ? undefined : process.env.OLO_KEY;
     const url = setup ? undefined : process.env.OLO_URL;
@@ -168,7 +241,7 @@ const connect = Command.make(
     yield* fs.rename(temp, saved);
     return yield* Console.log(`Connected to ${origin}`);
   })
-).pipe(Command.withDescription("Save an Olo connection, deploy on Cloudflare or connect an E2B project"));
+).pipe(Command.withDescription("Save your Olo URL and key, deploy on Cloudflare, or link Archil or E2B"));
 
 const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName) {
   const signIn = Effect.fnUntraced(function* signIn(args: Array<string>, env: Record<string, string> = {}) {

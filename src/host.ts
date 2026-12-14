@@ -359,9 +359,9 @@ export class Host extends DurableObject {
     if (this.external && settings) {
       const provider = await this.provider();
       await provider.launch(
-        bootstrap(settings.origin, await this.pairKey()),
+        bootstrap(settings.origin, await this.pairKey(), this.external),
         (sandbox) => this.kv.put("sandbox", sandbox),
-        settings.image
+        settings
       );
     } else {
       const c = this.box;

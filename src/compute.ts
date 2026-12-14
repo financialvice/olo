@@ -1,3 +1,12 @@
+import {
+  createSandbox as createArchil,
+  deleteSandbox as deleteArchil,
+  getSandbox as getArchil,
+  setSandboxTimeout as renewArchil,
+  Process as ArchilProcess,
+  fromApiKey as archil,
+} from "@distilled.cloud/archil";
+import type { ArchilOpContext } from "@distilled.cloud/archil";
 import { Credentials, credentials as daytona } from "@distilled.cloud/daytona/Credentials";
 import { executeCommand } from "@distilled.cloud/daytona/process";
 import {
@@ -19,9 +28,12 @@ import { Effect, Option, Redacted, Schedule, Stream, Unify } from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { Conflict } from "./api.ts";
+import type { Environment, ProviderKey } from "./api.ts";
 import { quote } from "./util.ts";
 
-export const bootstrap = (url: string, key: string) => `set -euo pipefail
+export const bootstrap = (url: string, key: string, provider: Provider) => {
+  const agent = `bun /tmp/agent.js ${quote(`${url.replace(/^http/u, "ws")}/connect`)} /`;
+  return `set -euo pipefail
 if [ "$(id -u)" != 0 ]; then sudo -n mkdir -p /work /homes && sudo -n chown "$(id -u)" /work /homes; fi
 export PATH="$HOME/.bun/bin:$PATH"
 command -v bun >/dev/null || curl -fsSL --max-time 10 https://bun.sh/install | bash || exit 77
@@ -30,7 +42,8 @@ bun -e 'const r = await fetch(process.argv[1], {
   headers: { authorization: "Bearer " + Bun.env.OLO_PAIR },
   redirect: "error", signal: AbortSignal.timeout(20000)
 }); if (!r.ok) process.exit(78); await Bun.write("/tmp/agent.js", r)' ${quote(`${url}/agent.js`)} || exit 78
-nohup bun /tmp/agent.js ${quote(`${url.replace(/^http/u, "ws")}/connect`)} / >/tmp/olo.log 2>&1 </dev/null &`;
+${provider === "archil" ? `exec ${agent}` : `nohup ${agent} >/tmp/olo.log 2>&1 </dev/null &`}`;
+};
 
 type Allocate = (id: string) => void;
 const ttl = 300;
@@ -40,10 +53,42 @@ const toolbox = (sandboxId: string, url?: string) =>
     Effect.map((c) => ({ ...c, sandboxId, toolboxBaseUrl: url ?? c.toolboxBaseUrl }))
   );
 const providers = {
+  archil: {
+    name: "Archil",
+    image: "OCI image",
+    launch: Effect.fn("Archil.launch")(function* launch(
+      command: string,
+      allocated: Allocate,
+      { image, mount }: Environment
+    ) {
+      const { data: sandbox } = yield* createArchil({
+        base_image: image ?? "oven/bun:1-debian",
+        max_ttl_seconds: ttl,
+        idle_ttl_seconds: 0,
+        wait: true,
+        mounts: mount && [{ disk_id: mount.disk, subdirectory: mount.path, path: "/data" }],
+      });
+      const sid = sandbox.sandbox_id;
+      allocated(sid);
+      let { status } = sandbox;
+      while (status === "pending") {
+        yield* Effect.sleep("500 millis");
+        ({ status } = (yield* getArchil({ sid })).data);
+      }
+      if (status !== "running") {
+        return yield* new Conflict({ error: `Archil startup failed (${status}). Check the image and any disk mount.` });
+      }
+      yield* ArchilProcess.run(sid, `bash -c ${quote(command)}`).pipe(Effect.scoped);
+      return 0;
+    }),
+    missing: (sid: string) => getArchil({ sid }).pipe(Effect.map(({ data }) => data.status !== "running")),
+    renew: (sid: string) => renewArchil({ sid, timeout: ttl }).pipe(Effect.asVoid),
+    destroy: (sid: string) => deleteArchil({ sid }).pipe(Effect.catchTag("NotFound", () => Effect.void)),
+  },
   e2b: {
     name: "E2B",
     image: "template",
-    launch: Effect.fn("E2B.launch")(function* launch(command: string, allocated: Allocate, image?: string) {
+    launch: Effect.fn("E2B.launch")(function* launch(command: string, allocated: Allocate, { image }: Environment) {
       const s = yield* createE2b({ templateID: image ?? "base", timeout: ttl, metadata: { app: "olo" } });
       allocated(s.sandboxID);
       const token = s.envdAccessToken;
@@ -63,14 +108,14 @@ const providers = {
       );
       return Option.getOrUndefined(end)?.exitCode;
     }),
-    read: (sandboxID: string) => getE2b({ sandboxID }).pipe(Effect.asVoid),
+    missing: (sandboxID: string) => getE2b({ sandboxID }).pipe(Effect.map(({ state }) => state === "paused")),
     renew: (sandboxID: string) => setSandboxTimeout({ sandboxID, timeout: ttl }).pipe(Effect.asVoid),
     destroy: (sandboxID: string) => deleteE2b({ sandboxID }).pipe(Effect.catchTag("NotFound", () => Effect.void)),
   },
   daytona: {
     name: "Daytona",
     image: "snapshot",
-    launch: Effect.fn("Daytona.launch")(function* launch(command: string, allocated: Allocate, image?: string) {
+    launch: Effect.fn("Daytona.launch")(function* launch(command: string, allocated: Allocate, { image }: Environment) {
       const { id } = yield* createDaytona({
         snapshot: image,
         user: "root",
@@ -91,30 +136,38 @@ const providers = {
       );
       return r.exitCode;
     }),
-    read: (sandboxIdOrName: string) => getSandbox({ sandboxIdOrName }).pipe(Effect.asVoid),
+    missing: (sandboxIdOrName: string) =>
+      getSandbox({ sandboxIdOrName }).pipe(
+        Effect.map(({ state }) => state === "stopped" || state === "archived" || state === "destroyed")
+      ),
     renew: (sandboxId: string) => executeCommand({ command: "true" }).pipe(toolbox(sandboxId), Effect.asVoid),
     destroy: (sandboxIdOrName: string) =>
       deleteDaytona({ sandboxIdOrName }).pipe(Effect.catchTag("SandboxNotFound", () => Effect.void)),
   },
 };
 export type Provider = keyof typeof providers;
-export const compute = (provider: Provider, key: string) => {
-  const apiKey = Redacted.make(key);
-  const run = async <A, E>(op: Effect.Effect<A, E, DaytonaOpContext | E2BOpContext>) =>
+export const compute = (provider: Provider, key: ProviderKey) => {
+  const apiKey = Redacted.make(key.apiKey);
+  const run = async <A, E>(op: Effect.Effect<A, E, DaytonaOpContext | E2BOpContext | ArchilOpContext>) =>
     await op.pipe(
-      Effect.provide([daytona({ apiKey }), e2b({ apiKey }), FetchHttpClient.layer]),
+      Effect.provide([
+        archil({ apiKey, region: key.region }),
+        daytona({ apiKey }),
+        e2b({ apiKey }),
+        FetchHttpClient.layer,
+      ]),
       Effect.timeout("90 seconds"),
       Effect.runPromise
     );
-  const { name, image: source, launch, read, renew, destroy } = providers[provider];
+  const { name, image: source, launch, missing, renew, destroy } = providers[provider];
   return {
-    launch: async (cmd: string, allocated: Allocate, image?: string) =>
-      await Unify.unify(launch(cmd, allocated, image)).pipe(
+    launch: async (cmd: string, allocated: Allocate, settings: Environment) =>
+      await Unify.unify(launch(cmd, allocated, settings)).pipe(
         Effect.catchTag(
           ["NotFound", "BadRequest", "UnprocessableEntity"],
           ({ _tag }) =>
             new Conflict({
-              error: `${name} could not launch the sandbox (${_tag}). Check the ${source} in environment.image.`,
+              error: `${name} could not launch the sandbox (${_tag}). Check ${settings.mount ? "the Archil image, disk ID and subdirectory" : `the ${source} in environment.image`}.`,
             })
         ),
         Effect.catchTag(
@@ -137,12 +190,9 @@ export const compute = (provider: Provider, key: string) => {
       ),
     missing: async (id: string) =>
       await run(
-        Unify.unify(read(id)).pipe(
+        Unify.unify(missing(id)).pipe(
           Effect.timeout("3 seconds"),
-          Effect.match({
-            onFailure: (e) => e._tag === "NotFound" || e._tag === "SandboxNotFound",
-            onSuccess: () => false,
-          })
+          Effect.orElseSucceed((e) => e._tag === "NotFound" || e._tag === "SandboxNotFound")
         )
       ),
     renew: async (id: string) => await run(Unify.unify(renew(id))),

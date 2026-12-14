@@ -20,6 +20,7 @@
     "typegen": "reylo migrate deploy && reylo generate typescript src/queries --out reylo/dist/queries.ts && bun ./reylo/ && bun ./agent/generate"
   },
   "dependencies": {
+    "@distilled.cloud/archil": "1.0.0-rc.23",
     "@distilled.cloud/daytona": "1.0.0-rc.23",
     "@distilled.cloud/e2b": "1.0.0-rc.23",
     "effect": "4.2.1",

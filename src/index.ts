@@ -372,7 +372,7 @@ const environments = HttpApiBuilder.group(Api, "environments", (h) =>
     put: ({ params, payload }) => call(async (t) => await t.index.setEnvironment(params.name, payload)),
     remove: ({ params }) => call(async (t) => await t.index.setEnvironment(params.name, null)).pipe(acknowledge),
     connect: ({ params, payload }) =>
-      call(async (t) => await t.index.provider(params.provider, payload.apiKey)).pipe(acknowledge),
+      call(async (t) => await t.index.provider(params.provider, payload)).pipe(acknowledge),
     disconnect: ({ params }) => call(async (t) => await t.index.provider(params.provider, null)).pipe(acknowledge),
   })
 );
