@@ -17,6 +17,7 @@ declare global {
     }
     interface Env extends Bindings {
       OWNER_KEY_HASH?: string;
+      OLO_OWNER_KEY?: string;
     }
   }
 }

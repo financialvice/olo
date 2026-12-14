@@ -24,6 +24,7 @@ import {
 import { HttpApiBuilder, HttpApiError } from "effect/http-api";
 import { createRemoteJWKSet, errors, jwtVerify } from "jose";
 
+import llms from "../docs/dist/llms.txt";
 import {
   Api,
   Auth,
@@ -58,6 +59,10 @@ export { Key, User } from "./users.ts";
 export { Intercept, Host } from "./host.ts";
 
 const config = env.ACCESS;
+const ownerHash = async () => {
+  const key = env.OLO_OWNER_KEY ?? "";
+  return env.OWNER_KEY_HASH ?? (!config && key.length >= 32 ? await sha256(key) : undefined);
+};
 const certs = config && createRemoteJWKSet(new URL("/cdn-cgi/access/certs", config.issuer));
 const invalid = (error: string) => Invalid.make({ error });
 const unauthorized = Unauthorized.make({ error: "unauthorized" });
@@ -106,7 +111,7 @@ const bearer: (typeof Auth.Service)["bearer"] = Effect.fn("Auth.bearer")(functio
   if (!key) return yield* unauthorized;
   const hash = yield* Effect.promise(async () => await sha256(key));
   const user =
-    env.OWNER_KEY_HASH === hash
+    (yield* Effect.promise(ownerHash)) === hash
       ? env.OWNER
       : yield* attempt(async () => await objects.Key.getByName(hash).user()).pipe(
           Effect.retry(backoff),
@@ -154,6 +159,7 @@ const origin = HttpServerRequest.HttpServerRequest.pipe(Effect.map((r) => new UR
 const system = HttpApiBuilder.group(Api, "system", (h) =>
   h.handleAll({
     health: () => Effect.succeed({ service: "olo" as const }),
+    llms: () => origin.pipe(Effect.map((url) => llms.replace("$OLO_URL", url))),
     install: () => origin.pipe(Effect.map((url) => `url=${quote(url)}\n${installer}`)),
   })
 );

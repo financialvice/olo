@@ -803,6 +803,10 @@ const System = HttpApiGroup.make("system")
       OpenApi.Summary,
       "Check API availability"
     ),
+    Endpoint.get("llms", "/llms.txt", { success: Schema.String.pipe(HttpApiSchema.asText()) }).annotate(
+      OpenApi.Summary,
+      "Find docs and setup links"
+    ),
     Endpoint.get("install", "/install", {
       success: Schema.String.pipe(HttpApiSchema.asText({ contentType: "text/x-sh" })),
     }).annotate(OpenApi.Summary, 'Install the CLI and host server with curl -fsSL "$OLO_URL/install" | bash')

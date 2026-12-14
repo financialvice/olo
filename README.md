@@ -10,3 +10,5 @@ should be:
 - unopinionated (must enable creative implementations)
 
 [Example clients](./examples/)
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/financialvice/olo)

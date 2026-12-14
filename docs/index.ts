@@ -52,7 +52,7 @@ ${kind === "cover" ? '<link rel="preload" href="/docs/marks/doto.woff2" as="font
 ${kind === "cover" ? reflection : ""}
 </html>`;
 
-const site = async () => {
+const site = async (url: string) => {
   const home = await readPage("index.md");
   const files = readdirSync(dir)
     .filter((name) => name !== "index.md" && name !== "olo.md" && /^[a-z0-9][a-z0-9-]*\.md$/u.test(name))
@@ -80,7 +80,7 @@ const site = async () => {
     links.push(`- [${label}](${page.path}index.md)`);
   }
   links.push(
-    `- [\`curl -fsSL ${origin}/install | bash\`](/install)`,
+    `- [\`curl -fsSL ${url}/install | bash\`](/install)`,
     "- [OpenAPI](/openapi.json)",
     "- [POST /feedback](/openapi.json#/paths/~1feedback/post)"
   );
@@ -99,7 +99,7 @@ if (Bun.argv.includes("--serve")) {
       const path = pathname.endsWith("/") ? `${pathname}index.html` : pathname;
       const asset = assets.get(path);
       if (asset !== undefined) return new Response(Bun.file(asset));
-      const pages = await site();
+      const pages = await site(origin);
       const body = pages.get(path);
       if (body === undefined) return new Response(null, { status: 404 });
       return new Response(body, { headers: { "content-type": Bun.file(path).type } });
@@ -107,8 +107,10 @@ if (Bun.argv.includes("--serve")) {
   });
   process.stdout.write("http://127.0.0.1:4141/\n");
 } else {
-  const pages = await site();
+  const pages = await site("$OLO_URL");
+  pages.set("/.assetsignore", "/llms.txt\n");
   const files = new Map<string, string | Bun.BunFile>(pages);
+
   for (const [url, file] of assets) files.set(url, Bun.file(file));
   const output = `${dir}/dist`;
   rmSync(output, { recursive: true, force: true });

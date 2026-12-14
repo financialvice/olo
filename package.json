@@ -11,7 +11,7 @@
   "scripts": {
     "olo": "examples/cli/olo.ts",
     "build": "bun run typegen && bun docs && bun build examples/cli/olo.ts --target=bun --minify --outfile=docs/dist/olo.js && bun build agent/install.ts --target=bun --outdir=agent/dist && bun build agent/state.ts --target=bun --minify --outfile=agent/dist/state.txt && bun build agent/agent.ts --target=bun --outfile=agent/dist/agent.txt",
-    "deploy": "bun run build && CLOUDFLARE_API_TOKEN=\"${CLOUDFLARE_API_TOKEN:-$(wrangler auth token --json | jq -r .token)}\" alchemy deploy --stage prod",
+    "deploy": "if [ -n \"$WORKERS_CI\" ]; then wrangler deploy; exit $?; fi; bun run build && CLOUDFLARE_API_TOKEN=\"${CLOUDFLARE_API_TOKEN:-$(wrangler auth token --json | jq -r .token)}\" alchemy deploy --stage prod",
     "format": "oxfmt && oxlint --fix",
     "lint": "bun run typegen && reylo lint src/queries && oxfmt --check && oxlint --deny-warnings",
     "typecheck": "bun run build && tsc -b",

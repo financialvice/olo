@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "olo-personal",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-04",
+  "compatibility_flags": ["nodejs_als"],
+  "assets": { "directory": "docs/dist" },
+  "version_metadata": { "binding": "VERSION" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "Host", "class_name": "Host" },
+      { "name": "Thread", "class_name": "Thread" },
+      { "name": "User", "class_name": "User" },
+      { "name": "Key", "class_name": "Key" },
+      { "name": "Account", "class_name": "Account" },
+      { "name": "OpenAI", "class_name": "OpenAI" },
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Host", "Thread", "User", "Key", "Account", "OpenAI"] }],
+  "containers": [
+    {
+      "class_name": "Host",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "agent/Dockerfile" } },
+    },
+  ],
+  "r2_buckets": [{ "binding": "FILES" }],
+  "ratelimits": [{ "name": "FEEDBACK_LIMIT", "namespace_id": "864201", "simple": { "limit": 10, "period": 60 } }],
+  "vars": { "OWNER": "local", "IMAGES": "base", "LOG_LEVEL": "info", "FEEDBACK_DAILY_BYTES": 67108864 },
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
+}
