@@ -38,7 +38,7 @@ set -eu
   cat >"$tmp/olo" <<EOF
 #!/bin/sh
 # Installed by olo
-export OLO_URL="\${OLO_URL:-$url}"
+export OLO_INSTALL_URL="$url"
 exec "\$HOME/.olo/bun-$bun" --no-env-file --no-install --config=/dev/null "\$HOME/.olo/olo.js" "\$@"
 EOF
   chmod 700 "$tmp/olo"
@@ -46,5 +46,5 @@ EOF
   mv "$tmp/olo.js" "$d/olo.js"
   mv "$tmp/olo" "$bin/olo"
   case ":$PATH:" in *":$bin:"*) ;; *) echo "export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
-  echo 'Run olo --help'
+  echo 'Run olo connect or olo --help'
 )

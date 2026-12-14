@@ -1,7 +1,10 @@
 #!/usr/bin/env bun
+import { homedir } from "node:os";
+
 import { BunRuntime, BunServices, BunSocket } from "@effect/platform-bun";
 import {
   Config,
+  ConfigProvider,
   Console,
   Context,
   Effect,
@@ -16,7 +19,7 @@ import {
   Stream,
 } from "effect";
 import { Argument, CliConfig, CliError, CliOutput as Output, Command, Flag, GlobalFlag, Prompt } from "effect/cli";
-import { FetchHttpClient, HttpClientRequest, HttpMethod } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpMethod } from "effect/http";
 import { HttpApiClient, OpenApi } from "effect/http-api";
 import { ChildProcess } from "effect/process";
 import { Socket } from "effect/socket";
@@ -25,7 +28,7 @@ import { host as serve } from "../../agent/host.ts";
 import { Api, CodexLogin, HarnessName, Msg, NewThread, Reference } from "../../src/api.ts";
 import { CliOutput } from "../../src/wire.ts";
 import type { CliInput, CliStart } from "../../src/wire.ts";
-import { client, connection, http, pages } from "../client.ts";
+import { client, connection, http, pages, server } from "../client.ts";
 
 const option = (name: string, description: string, schema: Schema.Codec<string, string> = Schema.NonEmptyString) =>
   Flag.String(name).pipe(Flag.withSchema(schema), Flag.withDescription(description), Flag.optional);
@@ -83,6 +86,90 @@ const exit = (code: number) =>
   Effect.sync(() => {
     process.exitCode = code;
   });
+const configHome = `${homedir()}/.olo`;
+const saved = `${configHome}/connection`;
+const defaults = ConfigProvider.layerAdd(
+  Effect.gen(function* load() {
+    const { OLO_URL, OLO_KEY, OLO_PAIR, OLO_INSTALL_URL } = process.env;
+    const fs = yield* FileSystem.FileSystem;
+    if (OLO_URL === undefined && OLO_KEY === undefined && OLO_PAIR === undefined && (yield* fs.exists(saved))) {
+      const [url, key] = (yield* fs.readFileString(saved)).split("\n");
+      return ConfigProvider.fromEnvRecord({ OLO_URL: url, OLO_KEY: key });
+    }
+    return ConfigProvider.fromEnvRecord({ OLO_URL: OLO_INSTALL_URL });
+  })
+);
+const connect = Command.make(
+  "connect",
+  { service: Argument.Literals("service", ["cloudflare", "e2b"]).pipe(Argument.withDefault(undefined)) },
+  Effect.fn(function* connect({ service }) {
+    const fs = yield* FileSystem.FileSystem;
+    if (service === "e2b") {
+      const { origin } = yield* connection;
+      const { environments } = yield* client;
+      let apiKey = process.env.E2B_API_KEY;
+      if (apiKey === undefined) {
+        const project = `${homedir()}/.e2b/config.json`;
+        if (yield* fs.exists(project)) {
+          const read = Schema.decodeUnknownEffect(
+            Schema.fromJsonString(
+              Schema.Struct({ projectName: Schema.NonEmptyString, projectApiKey: Schema.NonEmptyString })
+            )
+          );
+          const profile = yield* read(yield* fs.readFileString(project)).pipe(Effect.option);
+          if (Option.isSome(profile)) {
+            const message = `Connect E2B project ${profile.value.projectName} to ${origin}?`;
+            if (!(yield* Prompt.Confirm({ message }))) return yield* Console.log("Cancelled");
+            apiKey = profile.value.projectApiKey;
+          }
+        }
+        apiKey ??= Redacted.value(yield* Prompt.Hidden({ message: `E2B project key for ${origin}` })).trim();
+      }
+      const check = yield* HttpClient.get("https://api.e2b.dev/sandboxes", { headers: { "X-API-Key": apiKey } }).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.mapError(() => "Could not reach E2B")
+      );
+      if (check.status !== 200) return yield* Effect.fail(`E2B key check failed (HTTP ${check.status})`);
+      yield* environments.connect({ params: { provider: service }, payload: { apiKey } });
+      if (!(yield* environments.list()).some((e) => e.name === service)) {
+        yield* environments.put({ params: { name: service }, payload: { compute: service } });
+      }
+      return yield* Console.log(`Connected E2B to ${origin}. Run olo host --environment e2b`);
+    }
+    const setup = service === "cloudflare";
+    if (setup) {
+      yield* Console.error(
+        "Deploy in your account at https://deploy.workers.cloudflare.com/?url=https://github.com/financialvice/olo"
+      );
+      yield* Console.error("Set OLO_OWNER_KEY to a random secret (openssl rand -hex 32).");
+    }
+    const provided = setup ? undefined : process.env.OLO_KEY;
+    const url = setup ? undefined : process.env.OLO_URL;
+    if (provided !== undefined && url === undefined) {
+      return yield* Effect.fail("Set OLO_URL with OLO_KEY to save a connection");
+    }
+    const origin = yield* server(
+      url ??
+        (yield* Prompt.String({
+          message: "Olo Worker URL",
+          default: setup ? "" : (process.env.OLO_INSTALL_URL ?? ""),
+        })).trim()
+    );
+    const key = provided ?? Redacted.value(yield* Prompt.Hidden({ message: `Olo key for ${origin}` })).trim();
+    const config = ConfigProvider.fromEnvRecord({ OLO_URL: origin, OLO_KEY: key });
+    yield* client.pipe(
+      Effect.flatMap((api) => api.keys.list()),
+      Effect.provide(ConfigProvider.layer(config))
+    );
+    yield* fs.makeDirectory(configHome, { recursive: true, mode: 0o700 });
+    const temp = yield* fs.makeTempFileScoped({ directory: configHome });
+    yield* fs.chmod(temp, 0o600);
+    yield* fs.writeFileString(temp, `${origin}\n${key}\n`);
+    yield* fs.rename(temp, saved);
+    return yield* Console.log(`Connected to ${origin}`);
+  })
+).pipe(Command.withDescription("Save an Olo connection, deploy on Cloudflare or connect an E2B project"));
+
 const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName) {
   const signIn = Effect.fnUntraced(function* signIn(args: Array<string>, env: Record<string, string> = {}) {
     const { PATH, HOME, TERM, LANG, TMPDIR } = process.env;
@@ -243,6 +330,7 @@ const olo = root.pipe(
         native(name, args)
       ).pipe(Command.withDescription(`Run ${name} with all following arguments`))
     ),
+    connect,
     login,
     Command.make("serve", {}, () =>
       Config.all({ url: Config.URL("OLO_URL"), pair: Config.Redacted("OLO_PAIR") }).pipe(
@@ -356,6 +444,7 @@ BunRuntime.runMain(
   Command.runWith(olo, { version })(protectNativeArgs()).pipe(
     Effect.scoped,
     Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+    Effect.provide(defaults),
     Effect.provide([
       BunServices.layer,
       BunSocket.layerWebSocketConstructor,
