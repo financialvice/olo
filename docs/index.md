@@ -1,1 +1,1 @@
-# maximally minimal personal infra for running native Codex, Claude Code, and Antigravity agents on cloud machines _(using your subscriptions!)_
+# simple personal infra for running native Codex, Claude, and Antigravity agents on cloud machines _(using your subscriptions!)_

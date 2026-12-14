@@ -1,103 +1,86 @@
 import { readdirSync, rmSync } from "node:fs";
 
-const base = "/docs/";
 const { dir } = import.meta;
-const page = (slug: string) => (slug === "index" ? base : `${base}${slug}/`);
-const theme = `<button aria-label="Toggle theme" onclick="toggleTheme()">
-<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.5"/><path fill="currentColor" d="M10 2a8 8 0 0 0 0 16Z"/></svg></button>`;
+const marks = new Bun.Glob("marks/{*.svg,*.woff2,OFL.txt}");
+const assets = new Map<string, string>();
+for (const file of ["style.css", "olo.svg", "allo.woff2", "OFL.txt", ...marks.scanSync(dir)]) {
+  assets.set(`/docs/${file}`, `${dir}/${file}`);
+}
 
-const pages = async () => {
-  const files = readdirSync(dir)
-    .filter((name) => /^[a-z0-9][a-z0-9-]*\.md$/u.test(name))
-    .toSorted((a, b) => Number(b === "olo.md") - Number(a === "olo.md") || a.localeCompare(b));
-  return await Promise.all(
-    files.map(async (file) => {
-      const source = await Bun.file(`${dir}/${file}`).text();
-      const title = /^# (?<title>.+)/u.exec(source.trim())?.groups?.title;
-      if (title === undefined) throw new Error(`${file} needs a # heading`);
-      return {
-        slug: file.slice(0, -3),
-        title,
-        source,
-        body: Bun.markdown.html(source, { headings: { ids: true } }),
-      };
-    })
-  );
+const readPage = async (file: string) => {
+  const source = await Bun.file(`${dir}/${file}`).text();
+  const title = /^# (?<title>.+)/u.exec(source.trim())?.groups?.title;
+  if (title === undefined) throw new Error(`${file} needs a # heading`);
+  const body = Bun.markdown.html(source, { headings: { ids: true } });
+  return { path: `/docs/${file.slice(0, -3)}/`, title, source, body };
 };
 
-type Pages = Awaited<ReturnType<typeof pages>>;
-const render = (current: Pages[number], docs: Pages) => {
-  const { slug } = current;
-  const home = slug === "index";
-  const links = docs
-    .filter((doc) => doc.slug !== "index")
-    .map(
-      (doc) =>
-        `<a href="${page(doc.slug)}" ${slug === doc.slug ? 'aria-current="page"' : ""}>${Bun.escapeHTML(doc.title)}</a>`
-    )
-    .join("");
-  return `<!doctype html>
-<html lang="en">
+const cover = (body: string) => {
+  const logos = { Codex: "openai", Claude: "claude", Antigravity: "antigravity" };
+  return body.replace(/Codex[^<]*Antigravity/u, (names) => {
+    let displays = names;
+    for (const [name, logo] of Object.entries(logos)) {
+      const image = `<img src="/docs/marks/${logo}.svg" alt="">`;
+      const screen = `<span class="agent ${logo}">${image}${name}</span>`;
+      displays = displays.replace(new RegExp(`${name}(?<comma>,?)`, "u"), `<span>${screen}$<comma></span>`);
+    }
+    return `<span class="displays">${displays}</span>`;
+  });
+};
+
+const reflection = `<script>
+for (const display of document.querySelectorAll(".agent")) {
+  display.onpointermove = event => display.style.setProperty("--x", event.offsetX / display.offsetWidth);
+}
+</script>`;
+
+const layout = (title: string, content: string, kind: "cover" | "reading") => `<!doctype html>
+<html lang="en" class="${kind}">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${home ? "olo" : Bun.escapeHTML(current.title)} · Docs</title>
+<title>${Bun.escapeHTML(title)} · Docs</title>
 <link rel="alternate" type="text/markdown" href="index.md"><link rel="describedby" href="/llms.txt">
-<link rel="icon" href="/docs/olo.svg"><link rel="stylesheet" href="/docs/style.css">
-<script>
-const system = matchMedia("(prefers-color-scheme: dark)");
-const root = document.documentElement;
-let theme = null;
-try { theme = localStorage.getItem("theme") } catch {}
-function applyTheme() {
-  root.classList.toggle("dark", theme === null ? system.matches : theme === "dark");
-}
-function toggleTheme() {
-  const dark = !root.classList.contains("dark");
-  theme = dark === system.matches ? null : dark ? "dark" : "light";
-  applyTheme();
-  try {
-    if (theme === null) localStorage.removeItem("theme");
-    else localStorage.setItem("theme", theme);
-  } catch {}
-}
-system.addEventListener("change", applyTheme);
-applyTheme();
-</script>
+<link rel="icon" href="/docs/olo.svg">
+<link rel="preload" href="/docs/allo.woff2" as="font" type="font/woff2" crossorigin>
+${kind === "cover" ? '<link rel="preload" href="/docs/marks/doto.woff2" as="font" type="font/woff2" crossorigin>' : ""}
+<link rel="stylesheet" href="/docs/style.css">
 <header>
-  <a class="brand" href="/"><img src="/docs/olo.svg" width="55" height="28" alt="olo">Docs</a>
-  <a href="/openapi.json" target="_blank" rel="noopener">OpenAPI <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg></a>
-  ${theme}
+  <a href="/" class="logo" aria-label="olo"></a>
+  <a href="/docs/olo/">Docs</a>
 </header>
-<main class="${home ? "cover" : "reading"}">
-  <article>${current.body}</article>
-  ${home ? '<img class="print" src="/docs/relay.webp" width="2172" height="724" alt="">' : ""}
-  ${links === "" ? "" : `<nav aria-label="Docs">${links}</nav>`}
-</main>
+<main>${content}</main>
+${kind === "cover" ? reflection : ""}
 </html>`;
-};
 
 const site = async () => {
-  const docs = await pages();
-  const home = docs.find(({ slug }) => slug === "index");
-  if (!home) throw new Error("Missing docs/index.md");
-  const files = new Map<string, string | Bun.BunFile>();
-  for (const file of ["style.css", "olo.svg", "relay.webp"]) files.set(base + file, Bun.file(`${dir}/${file}`));
+  const home = await readPage("index.md");
+  const files = readdirSync(dir)
+    .filter((name) => name !== "index.md" && name !== "olo.md" && /^[a-z0-9][a-z0-9-]*\.md$/u.test(name))
+    .toSorted();
+  const docs = await Promise.all(["olo.md", ...files].map(readPage));
+  const pages = new Map<string, string>();
+  const landing = layout("olo", cover(home.body), "cover");
+  for (const path of ["/", "/docs/"]) {
+    pages.set(`${path}index.html`, landing);
+    pages.set(`${path}index.md`, home.source);
+  }
+
   const links = ["- [Docs](/index.md)"];
-  for (const doc of docs) {
-    const path = page(doc.slug);
-    const html = render(doc, docs);
-    files.set(`${path}index.html`, html);
-    files.set(`${path}index.md`, doc.source);
-    if (doc === home) {
-      files.set("/index.html", html);
-      files.set("/index.md", home.source);
-    } else {
-      const label = doc.title.replaceAll(/[[\]\\]/gu, String.raw`\$&`);
-      links.push(`- [${label}](${path}index.md)`);
-    }
+  for (const page of docs) {
+    const nav = docs
+      .map(
+        ({ path, title }) =>
+          `<a href="${path}"${path === page.path ? ' aria-current="page"' : ""}>${Bun.escapeHTML(title)}</a>`
+      )
+      .join("");
+    const content = `<nav aria-label="Docs">${nav}</nav><article>${page.body}</article>`;
+    pages.set(`${page.path}index.html`, layout(page.title, content, "reading"));
+    pages.set(`${page.path}index.md`, page.source);
+    const label = page.title.replaceAll(/[[\]\\]/gu, String.raw`\$&`);
+    links.push(`- [${label}](${page.path}index.md)`);
   }
   links.push("- [OpenAPI](/openapi.json)", "- [POST /feedback](/openapi.json#/paths/~1feedback/post)");
-  files.set("/llms.txt", `# olo\n\n> ${home.title}\n\n## Docs\n\n${links.join("\n")}\n`);
-  return files;
+  pages.set("/llms.txt", `# olo\n\n> ${home.title}\n\n## Docs\n\n${links.join("\n")}\n`);
+  return pages;
 };
 
 if (Bun.argv.includes("--serve")) {
@@ -107,17 +90,21 @@ if (Bun.argv.includes("--serve")) {
     async fetch(request) {
       const { pathname } = new URL(request.url);
       if (pathname === "/openapi.json") return Response.redirect("https://olo.clad-health.workers.dev/openapi.json");
-      if (pathname === "/docs") return Response.redirect(base);
+      if (pathname === "/docs") return Response.redirect("/docs/");
       const path = pathname.endsWith("/") ? `${pathname}index.html` : pathname;
-      const files = await site();
-      const body = files.get(path);
+      const asset = assets.get(path);
+      if (asset !== undefined) return new Response(Bun.file(asset));
+      const pages = await site();
+      const body = pages.get(path);
       if (body === undefined) return new Response(null, { status: 404 });
       return new Response(body, { headers: { "content-type": Bun.file(path).type } });
     },
   });
   process.stdout.write("http://127.0.0.1:4141/\n");
 } else {
-  const files = await site();
+  const pages = await site();
+  const files = new Map<string, string | Bun.BunFile>(pages);
+  for (const [url, file] of assets) files.set(url, Bun.file(file));
   const output = `${dir}/dist`;
   rmSync(output, { recursive: true, force: true });
   await Promise.all([...files].map(async ([path, body]) => await Bun.write(output + path, body)));
