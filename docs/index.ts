@@ -2,6 +2,7 @@ import { readdirSync, rmSync } from "node:fs";
 
 const { dir } = import.meta;
 const origin = "https://olo.clad-health.workers.dev";
+const hosted = Boolean(process.env.OLO_SENDER);
 const marks = new Bun.Glob("marks/{*.svg,*.woff2,OFL.txt}");
 const assets = new Map<string, string>();
 for (const file of ["style.css", "olo.svg", "allo.woff2", "OFL.txt", ...marks.scanSync(dir)]) {
@@ -35,11 +36,11 @@ for (const display of document.querySelectorAll(".agent")) {
 }
 </script>`;
 
-const layout = (title: string, content: string, kind: "cover" | "reading") => `<!doctype html>
+const layout = (title: string, content: string, kind: "cover" | "reading" | "login") => `<!doctype html>
 <html lang="en" class="${kind}">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${Bun.escapeHTML(title)} · Docs</title>
-<link rel="alternate" type="text/markdown" href="index.md"><link rel="describedby" href="/llms.txt">
+<title>${Bun.escapeHTML(title)} · ${kind === "login" ? "olo" : "Docs"}</title>
+${kind === "login" ? '<meta name="robots" content="noindex">' : '<link rel="alternate" type="text/markdown" href="index.md">'}<link rel="describedby" href="/llms.txt">
 <link rel="icon" href="/docs/olo.svg">
 <link rel="preload" href="/docs/allo.woff2" as="font" type="font/woff2" crossorigin>
 ${kind === "cover" ? '<link rel="preload" href="/docs/marks/doto.woff2" as="font" type="font/woff2" crossorigin>' : ""}
@@ -47,6 +48,7 @@ ${kind === "cover" ? '<link rel="preload" href="/docs/marks/doto.woff2" as="font
 <header>
   <a href="/" class="logo" aria-label="olo"></a>
   <a href="/docs/olo/">Docs</a>
+  ${hosted && kind !== "login" ? '<a href="/login/">Sign in</a>' : ""}
 </header>
 <main>${content}</main>
 ${kind === "cover" ? reflection : ""}
@@ -66,6 +68,14 @@ const site = async (url: string) => {
   }
 
   const links = ["- [Docs](/index.md)"];
+  if (hosted) {
+    const login = await Bun.file(`${dir}/../examples/login.html`).text();
+    pages.set("/login/index.html", layout("Sign in", login, "login"));
+    pages.set(
+      "/_headers",
+      "/login/*\n  X-Frame-Options: DENY\n  Content-Security-Policy: frame-ancestors 'none'; form-action 'none'\n  Referrer-Policy: no-referrer\n"
+    );
+  }
   for (const page of docs) {
     const nav = docs
       .map(
@@ -81,6 +91,7 @@ const site = async (url: string) => {
   }
   links.push(
     `- [\`curl -fsSL ${url}/install | bash\`](/install)`,
+    ...(hosted ? ["- [`olo login`](/login/)"] : []),
     "- [OpenAPI](/openapi.json)",
     "- [POST /feedback](/openapi.json#/paths/~1feedback/post)"
   );

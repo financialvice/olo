@@ -3,7 +3,7 @@
   "name": "olo-personal",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-04",
-  "compatibility_flags": ["nodejs_als"],
+  "compatibility_flags": ["nodejs_als", "global_fetch_strictly_public"],
   "assets": { "directory": "docs/dist" },
   "version_metadata": { "binding": "VERSION" },
   "durable_objects": {

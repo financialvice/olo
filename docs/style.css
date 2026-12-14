@@ -45,9 +45,12 @@ body::after {
 header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 1.6rem;
   padding: 2.1rem 0;
   font-weight: 520;
+}
+.logo {
+  margin-right: auto;
 }
 .logo::before {
   content: "";
@@ -80,6 +83,67 @@ h3 {
 h1 {
   font-size: clamp(2.4rem, 4.3vw, 3.8rem);
   text-wrap: balance;
+}
+
+.login main {
+  max-width: 23.5rem;
+  margin: clamp(2.5rem, 15vh, 10rem) auto 4rem;
+  overflow-wrap: anywhere;
+}
+.login h1 {
+  font-size: 2.55rem;
+  margin-bottom: 1.5rem;
+}
+.login label {
+  display: block;
+  margin-top: 1rem;
+}
+.login input,
+.login button {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  border-radius: 0.65rem;
+  padding: 0.72rem 1rem;
+}
+.login input {
+  margin-top: 0.3rem;
+  border: 1px solid color-mix(in srgb, currentColor 27%, transparent);
+  color: inherit;
+  background: light-dark(#fff, #ffffff08);
+}
+.login input:focus-visible,
+.login button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.login input[readonly] {
+  opacity: 0.75;
+}
+#code {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.34em;
+}
+#key {
+  font-family: ui-monospace, monospace;
+}
+.login button {
+  border: 0;
+  background: light-dark(var(--black), var(--amber));
+  color: var(--paper);
+  margin: 1.5rem auto 1rem;
+  cursor: pointer;
+  font-weight: 600;
+}
+.login button:hover {
+  opacity: 0.88;
+}
+.login button:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+.login [role="status"] {
+  color: light-dark(#af3221, #ffae82);
 }
 
 /* Articles */

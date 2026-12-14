@@ -5,6 +5,7 @@ import { decodeJwt } from "jose";
 
 import { Missing, CodexLogin, Invalid } from "./api.ts";
 import type { Cred, HarnessName, LoginStatus, Model } from "./api.ts";
+import type { Runtime } from "./host.ts";
 import { log, report } from "./observability.ts";
 import { scoped } from "./util.ts";
 
@@ -99,17 +100,18 @@ const rejectionStatus: (error: string) => Status = (error) => {
 
 const probe = Effect.fn("Account.probe")(function* probe(
   objects: Cloudflare.Exports,
-  user: string,
+  runtime: Runtime,
   account: string,
   harness: HarnessName,
   verify: boolean
 ) {
   const id = crypto.randomUUID();
+  const { user } = runtime;
   const key = scoped(user, id);
   const host = objects.Host.getByName(key);
   const thread = objects.Thread.getByName(key);
   yield* Effect.acquireRelease(
-    Effect.promise(async () => await host.init(id, key, "container")),
+    Effect.promise(async () => await host.init(id, key, "container", runtime)),
     () => Effect.promise(async () => await host.destroy())
   );
   const input = verify ? "Reply only OK. Do not use tools." : undefined;
@@ -140,7 +142,7 @@ export class Account extends DurableObject {
     return a;
   }
 
-  async check(user: string, name: string, candidate?: Cred) {
+  async check(runtime: Runtime, name: string, candidate?: Cred) {
     const a = candidate ?? this.kv.get<Stored>("account");
     if (
       a === undefined ||
@@ -152,7 +154,7 @@ export class Account extends DurableObject {
     }
     if (candidate) this.candidate = { cred: candidate, models: [] };
     try {
-      const status = await Effect.runPromise(probe(this.ctx.exports, user, name, a.harness, true));
+      const status = await Effect.runPromise(probe(this.ctx.exports, runtime, name, a.harness, true));
       log(status === "valid" ? "info" : "warn", "account.checked", { harness: a.harness, status });
       return { status, models: this.candidate?.models };
     } catch (error) {
@@ -163,7 +165,7 @@ export class Account extends DurableObject {
     }
   }
 
-  put(a: Stored, user: string, name: string, login?: string, models?: Array<Model>) {
+  put(a: Stored, runtime: Runtime | undefined, name: string, login?: string, models?: Array<Model>) {
     if (login === undefined) this.kv.delete("login");
     else this.kv.put("login", login);
     this.kv.put("revision", crypto.randomUUID());
@@ -171,7 +173,7 @@ export class Account extends DurableObject {
     if (models) this.models(models);
     else {
       this.kv.delete("models");
-      this.ctx.waitUntil(Effect.runPromise(probe(this.ctx.exports, user, name, a.harness, false)));
+      if (runtime) this.ctx.waitUntil(Effect.runPromise(probe(this.ctx.exports, runtime, name, a.harness, false)));
     }
     return this.info();
   }
@@ -222,13 +224,13 @@ export class Account extends DurableObject {
 
   refreshLock = Semaphore.makeUnsafe(1);
 
-  async login(login: Login, user: string, name: string) {
+  async login(login: Login, runtime: Runtime | undefined, name: string) {
     const revision = this.kv.get("revision");
     const update = Effect.gen({ self: this }, function* update() {
       const result = yield* refresh(login, "forced");
       if ("error" in result) return result;
       if (this.kv.get("revision") !== revision) return { reauth: false, error: "Account changed during sign-in." };
-      return this.put({ harness: "codex" }, user, name, JSON.stringify(result.login));
+      return this.put({ harness: "codex" }, runtime, name, JSON.stringify(result.login));
     });
     return await Effect.runPromise(this.refreshLock.withPermit(update));
   }

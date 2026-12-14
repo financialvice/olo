@@ -107,15 +107,20 @@ const idleTimeout = Schema.String.check(
   default: DEFAULT_IDLE,
 });
 const providers = ["archil", "e2b", "daytona"] as const;
-const provider = Schema.Literals(providers);
-const compute = Schema.Literals(["cloudflare", ...providers]);
+const provider = Schema.Literals(["cloudflare", ...providers]);
 const credential = Schema.Struct({
   apiKey: Schema.NonEmptyString,
+  url: optional(
+    Schema.NonEmptyString.annotate({
+      description: "Private Olo Worker origin. Cloudflare only. Use a key with scope cloudflare.",
+    })
+  ),
   region: optional(Schema.NonEmptyString.annotate({ description: "Archil key region. Defaults to aws-us-east-1." })),
 });
+export type Provider = typeof provider.Type;
 export type ProviderKey = typeof credential.Type;
 const settings = {
-  compute: optional(compute),
+  compute: optional(provider),
   setup: optional(
     Schema.NonEmptyString.annotate({ description: "Shell command run on each new machine before restoring /work." })
   ),
@@ -175,7 +180,10 @@ export const NewThread = Schema.Struct({
   examples: [{ agent: { harness: "codex" }, input: "List your tools" }],
 });
 export type NewThread = typeof NewThread.Type;
-export const NewKey = Schema.Struct({ name: optional(Schema.String) });
+const scope = optional(
+  Schema.Literal("cloudflare").annotate({ description: "Containers and R2 only. Omit for a full account key." })
+);
+export const NewKey = Schema.Struct({ name: optional(Schema.String.check(Schema.isMaxLength(80))), scope });
 export const Exec = Schema.Struct({
   cmd: Schema.NonEmptyString,
   stdin: optional(Schema.String.annotate({ description: "Text piped to the command, e.g. cat > file.txt." })),
@@ -286,7 +294,7 @@ export const Host = Schema.Struct({
   ...id,
   kind: Kind,
   ...placement,
-  compute: optional(compute),
+  compute: optional(provider),
   image: optional(Schema.NonEmptyString),
   idleAt: Schema.NullOr(Schema.Finite).annotate({
     description: "Scheduled sleep time in Unix milliseconds, or null when busy or exempt.",
@@ -319,7 +327,7 @@ export const Thread = Schema.Struct({
   version: Schema.String.annotate({ description: "Olo Worker version." }),
 }).annotate({ identifier: "Thread" });
 const key = { ...id, name: nullable };
-export const Key = Schema.Struct({ ...key, created: Schema.Finite }).annotate({ identifier: "Key" });
+export const Key = Schema.Struct({ ...key, scope, created: Schema.Finite }).annotate({ identifier: "Key" });
 const ok = Schema.Struct({ ok: Schema.Boolean }).annotate({ identifier: "Ack", description: "Operation acknowledged" });
 const text = Schema.String.pipe(HttpApiSchema.asText());
 const createdStatus = HttpApiSchema.status(201);
@@ -335,15 +343,13 @@ export const Unauthorized = problem("Unauthorized", 401, "Missing or invalid cre
 export const Forbidden = problem("Forbidden", 403, "Owner access required");
 export const Missing = problem("Missing", 404, "Resource not found");
 export const Conflict = problem("Conflict", 409, "Operation unavailable in the current state");
-export const RateLimited = problem("RateLimited", 429, "Too many submissions");
+export const RateLimited = problem("RateLimited", 429, "Too many requests");
 export const Unavailable = problem("Unavailable", 503, "Service unavailable");
 export const Internal = problem("Internal", 500, "Internal error");
 
 export class Principal extends Context.Service<Principal, string>()("olo/Principal") {}
 export class Auth extends HttpApiMiddleware.Service<Auth, { provides: Principal }>()("olo/Auth", {
   security: {
-    access: HttpApiSecurity.apiKey({ in: "header", key: "cf-access-token" }),
-    cookie: HttpApiSecurity.apiKey({ in: "cookie", key: "CF_Authorization" }),
     bearer: HttpApiSecurity.bearer,
   },
   error: [Unauthorized, Missing, Conflict, Unavailable, Internal],
@@ -353,7 +359,7 @@ export class Validate extends HttpApiMiddleware.Service<Validate>()("olo/Validat
 }) {}
 
 export class Observe extends HttpApiMiddleware.Service<Observe>()("olo/Observe") {}
-export class FeedbackLimit extends HttpApiMiddleware.Service<FeedbackLimit>()("olo/FeedbackLimit", {
+export class PublicLimit extends HttpApiMiddleware.Service<PublicLimit>()("olo/PublicLimit", {
   error: [RateLimited, Unavailable, Internal],
 }) {}
 
@@ -361,10 +367,40 @@ const pathId = (description: string) => ({ id: Reference.annotate({ description 
 const keyId = pathId("Public ID from the key list.");
 const hostId = pathId("Host ID returned by host or thread creation.");
 const threadId = pathId("Thread ID returned by thread creation.");
+const issuedKey = Schema.Struct({ ...key, key: Schema.String })
+  .annotate({ identifier: "IssuedKey" })
+  .pipe(createdStatus);
+const challenge = Schema.String.check(Schema.isUUID());
+export const Email = Schema.String.check(
+  Schema.isMaxLength(254),
+  Schema.isPattern(/^[a-z0-9._%+'-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu)
+);
+export const Code = Schema.String.check(Schema.isPattern(/^\d{8}$/u));
+const Login = HttpApiGroup.make("auth")
+  .annotate(OpenApi.Description, "Hosted sign-up and sign-in. Private deployments use the owner key.")
+  .add(
+    Endpoint.post("code", "/auth/code", {
+      payload: Schema.Struct({
+        email: Email,
+      }),
+      success: Schema.Struct({ id: challenge }),
+    }).annotate(OpenApi.Summary, "Email an eight-digit code valid for ten minutes"),
+    Endpoint.post("verify", "/auth/verify", {
+      payload: Schema.Struct({
+        id: challenge,
+        code: Code,
+        name: optional(Schema.String.check(Schema.isMaxLength(80))),
+      }),
+      success: issuedKey,
+      error: Unauthorized,
+    }).annotate(OpenApi.Summary, "Exchange the request ID and code for a revocable bearer key")
+  )
+  .middleware(Validate)
+  .middleware(PublicLimit);
 const Keys = HttpApiGroup.make("keys")
   .annotate(
     OpenApi.Description,
-    "Each bearer key gives full access to the same Olo user, including creating keys and running shell commands."
+    "By default keys have full account access, including creating keys and running shell commands."
   )
   .add(
     Endpoint.get("list", "/keys", { success: Schema.Array(Key) }).annotate(
@@ -373,7 +409,7 @@ const Keys = HttpApiGroup.make("keys")
     ),
     Endpoint.post("mint", "/keys", {
       payload: [NewKey, Schema.Null],
-      success: Schema.Struct({ ...key, key: Schema.String }).pipe(createdStatus),
+      success: issuedKey,
     }).annotate(OpenApi.Summary, "Mint a key and reveal its secret once"),
     Endpoint.delete("revoke", "/keys/:id", { params: keyId, success: ok }).annotate(
       OpenApi.Summary,
@@ -523,11 +559,15 @@ const Environments = HttpApiGroup.make("environments")
       OpenApi.Summary,
       "Remove settings and keep files"
     ),
+    Endpoint.get("providers", "/providers", { success: Schema.Array(provider) }).annotate(
+      OpenApi.Summary,
+      "List connected providers without secrets"
+    ),
     Endpoint.put("connect", "/providers/:provider", {
       params: { provider },
       payload: credential,
       success: ok,
-    }).annotate(OpenApi.Summary, "Set a private compute API key"),
+    }).annotate(OpenApi.Summary, "Connect a compute provider. Cloudflare also supplies R2 storage"),
     Endpoint.delete("disconnect", "/providers/:provider", {
       params: { provider },
       success: ok,
@@ -789,7 +829,7 @@ const Feedback = HttpApiGroup.make("feedback")
         .annotate({ description: "Exceeded JSON (32 KiB) or multipart (4 MiB, 8 files) limits" }),
     })
       .annotate(OpenApi.Summary, "Send feedback without a key")
-      .middleware(FeedbackLimit),
+      .middleware(PublicLimit),
     Endpoint.get("list", "/feedback", {
       query: {
         before: optional(
@@ -833,7 +873,7 @@ export const Api = HttpApi.make("olo")
   .add(Threads, Hosts, Environments, Files, Accounts, OpenAI, Keys)
   .middleware(Validate)
   .middleware(Auth)
-  .add(Feedback, System)
+  .add(Feedback, Login, System)
   .middleware(Observe)
   .annotate(HttpApi.PayloadParseOptions, { onExcessProperty: "error" })
   .annotate(HttpApi.QueryParseOptions, { onExcessProperty: "error" })
@@ -844,6 +884,6 @@ export const Api = HttpApi.make("olo")
       transform: (spec) => compact(spec, numbers),
       version: "2.0.0",
       description:
-        "Run Codex, Claude Code or Antigravity (agy) with your subscription. Use an Olo bearer key. Cloudflare Access is optional. POST /threads, then poll /threads/{id}/events. Timestamps are Unix milliseconds.",
+        "Run Codex, Claude Code or Antigravity (agy) with your subscription. Use an Olo bearer key. For hosted sign-in use /auth/code then /auth/verify. POST /threads, then poll /threads/{id}/events. Timestamps are Unix milliseconds.",
     })
   );

@@ -1,10 +1,11 @@
 import { Array, Effect, Schema, Stream } from "effect";
 
-import state from "../agent/dist/state.txt";
-import { Conflict, FilePath } from "./api.ts";
-import type { User, Entry } from "./users.ts";
-import { attempt, quote } from "./util.ts";
-import type { Transfer } from "./wire.ts";
+import state from "../../agent/dist/state.txt";
+import { Conflict, FilePath } from "../api.ts";
+import type { User, Entry } from "../users.ts";
+import { attempt, quote } from "../util.ts";
+import type { Transfer } from "../wire.ts";
+import type { Bucket } from "./cloudflare.ts";
 
 const entryPath = FilePath.check(Schema.isPattern(/^(?:work|homes)\//u));
 const row = Schema.Struct({
@@ -94,7 +95,7 @@ const act = (run: Run, input: Transfer) =>
     return r.out;
   });
 
-const unpack = Effect.fnUntraced(function* unpack(bucket: R2Bucket, run: Run, files: Pack) {
+const unpack = Effect.fnUntraced(function* unpack(bucket: Bucket, run: Run, files: Pack) {
   const [file] = files;
   const { blob } = file;
   if (blob === undefined) return files;
@@ -124,7 +125,7 @@ const unpack = Effect.fnUntraced(function* unpack(bucket: R2Bucket, run: Run, fi
   return [];
 }, Effect.scoped);
 
-export const restore = Effect.fn("Files.restore")(function* restore(bucket: R2Bucket, prior: Snapshot, run: Run) {
+export const restore = Effect.fn("Files.restore")(function* restore(bucket: Bucket, prior: Snapshot, run: Run) {
   const packs = Map.groupBy(prior.entries.values(), (e) => e.blob);
   const childrenBeforeParents = packs.get(undefined)?.toReversed() ?? [];
   packs.delete(undefined);
@@ -141,7 +142,7 @@ export const restore = Effect.fn("Files.restore")(function* restore(bucket: R2Bu
   return prior;
 });
 
-const pack = Effect.fnUntraced(function* pack(bucket: R2Bucket, run: Run, blob: string, group: Pack) {
+const pack = Effect.fnUntraced(function* pack(bucket: Bucket, run: Run, blob: string, group: Pack) {
   const [first] = group;
   const size = first.bytes ?? 0;
   if (size > chunk) {
@@ -174,7 +175,7 @@ const pack = Effect.fnUntraced(function* pack(bucket: R2Bucket, run: Run, blob: 
 });
 
 export const checkpoint = Effect.fn("Files.checkpoint")(function* checkpoint(
-  bucket: R2Bucket,
+  bucket: Bucket,
   user: DurableObjectStub<User>,
   id: string,
   prior: Snapshot,

@@ -1,0 +1,101 @@
+<form id="login" method="post">
+  <h1>Sign in to olo</h1>
+  <label>
+    Email
+    <input id="email" type="email" required maxlength="254" autocomplete="email" autofocus />
+  </label>
+  <section hidden>
+    <label>
+      8-digit code
+      <input
+        id="code"
+        inputmode="numeric"
+        maxlength="8"
+        pattern="[0-9]{8}"
+        autocomplete="one-time-code"
+        disabled
+        required
+      />
+    </label>
+    <label>Key name <input id="label" placeholder="Browser" maxlength="80" autocomplete="off" /></label>
+  </section>
+  <button id="submit">Email me a code</button>
+  <a href="/login/" hidden>Start over</a>
+</form>
+<section id="issued" hidden>
+  <h1>Your API key</h1>
+  <p>This key gives full access to your account. Save it now. You’ll only see it once.</p>
+  <input id="key" type="text" aria-label="API key" readonly autocomplete="off" />
+  <button id="copy" type="button">Copy key</button>
+  <a href="/openapi.json">OpenAPI ↗</a>
+</section>
+<p role="status"></p>
+<script>
+  const get = (selector) => document.querySelector(selector);
+  const form = get("#login"),
+    email = get("#email"),
+    code = get("#code"),
+    submit = get("#submit");
+  const statusLine = get("[role=status]");
+  let id;
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    statusLine.textContent = "";
+    const title = submit.textContent;
+    submit.textContent = id ? "Signing in…" : "Sending…";
+    email.readOnly = true;
+    try {
+      const payload = id
+        ? { id, code: code.value.trim(), name: get("#label").value.trim() || "Browser" }
+        : { email: email.value.trim() };
+      const response = await fetch(id ? "/auth/verify" : "/auth/code", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        redirect: "error",
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        statusLine.textContent = result.error;
+        if (id) code.select();
+        return;
+      }
+      if (!id) {
+        id = result.id;
+        code.disabled = false;
+        get("form section").hidden = get("form a").hidden = false;
+        get("h1").textContent = "Check your email";
+        code.focus();
+        return;
+      }
+      form.remove();
+      get("#issued").hidden = false;
+      get("#key").value = result.key;
+      get("#copy").focus();
+    } catch {
+      statusLine.textContent = "Couldn’t reach Olo. Try again.";
+    } finally {
+      email.readOnly = Boolean(id);
+      submit.textContent = id ? "Get API key" : title;
+      submit.disabled = false;
+    }
+  };
+  get("#copy").onclick = async () => {
+    const key = get("#key");
+    try {
+      await navigator.clipboard.writeText(key.value);
+      get("#copy").textContent = "Copied";
+    } catch {
+      key.select();
+      statusLine.textContent = "Copy the selected key.";
+    }
+  };
+  window.onpagehide = () => {
+    get("#key").value = "";
+  };
+  window.onpageshow = (event) => {
+    if (event.persisted) location.reload();
+  };
+</script>

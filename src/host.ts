@@ -1,14 +1,16 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint, env as bindings } from "cloudflare:workers";
 import { Deferred, Duration, Effect, Latch, Schedule, Schema } from "effect";
 import type { Exit, Types } from "effect";
 
 import script from "../agent/dist/agent.txt";
 import { Conflict, DEFAULT_IDLE, HarnessName, Missing, Reference } from "./api.ts";
 import type { Environment, Exec, Kind, NewHost } from "./api.ts";
-import { bootstrap, compute } from "./compute.ts";
+import { bucket, cloudflare, connectFirst } from "./cloud/cloudflare.ts";
+import type { Machine } from "./cloud/cloudflare.ts";
+import { bootstrap, compute } from "./cloud/compute.ts";
+import { checkpoint, restore, snapshot } from "./cloud/storage.ts";
+import type { Snapshot } from "./cloud/storage.ts";
 import { log, report } from "./observability.ts";
-import { checkpoint, restore, snapshot } from "./storage.ts";
-import type { Snapshot } from "./storage.ts";
 import { attempt, scoped, sha256, write } from "./util.ts";
 import { CliStart, FromAgent, PING_MS, VERSION } from "./wire.ts";
 import type { ToAgent } from "./wire.ts";
@@ -35,9 +37,11 @@ const OFFLINE_MS = 60_000;
 export const LOST = "host lost during execution";
 export const OFFLINE = "host is offline";
 const AGENT_HOST = "olo.internal";
-export interface Settings extends Environment {
+export interface Runtime {
   user: string;
   origin: string;
+}
+export interface Settings extends Environment, Runtime {
   managed: boolean;
   path: string;
   environment?: string;
@@ -50,6 +54,7 @@ export const hostSettings = async (
   { from, environment, path = `scratch/${id}`, idleTimeout }: typeof NewHost.Type,
   managed = false
 ) => {
+  if (user !== bindings.OWNER && !(await objects.User.getByName(user).provider("cloudflare"))) throw connectFirst();
   let settings: Environment & { environment?: string } = {};
   if (from !== undefined) settings = await objects.Host.getByName(scoped(user, from)).fork(path);
   else if (environment !== undefined) settings = await objects.User.getByName(user).resolveEnvironment(environment);
@@ -102,16 +107,20 @@ export class Host extends DurableObject {
   get running() {
     return this.external ? this.sandbox !== undefined : this.box.running;
   }
+  get runtime() {
+    return this.settings ?? this.kv.get<Runtime>("runtime");
+  }
   get external() {
-    const p = this.settings?.compute;
-    return p === "cloudflare" ? undefined : p;
+    const p = this.settings?.compute ?? "cloudflare";
+    return p === "cloudflare" && this.runtime?.user === this.env.OWNER ? undefined : p;
   }
   get index() {
-    return this.ctx.exports.User.getByName(this.settings?.user ?? "");
+    return this.ctx.exports.User.getByName(this.runtime?.user ?? "");
   }
   async provider() {
     const p = this.external;
     const key = p && (await this.index.provider(p));
+    if (p === "cloudflare") return cloudflare(key);
     if (key === undefined || p === undefined) throw new Missing({ error: "provider key not found" });
     return compute(p, key);
   }
@@ -134,6 +143,24 @@ export class Host extends DurableObject {
       socket.close(4008, "heartbeat timeout");
       return false;
     });
+  }
+
+  async machine(method: string, init?: Machine) {
+    const c = this.box;
+    if (method === "DELETE") {
+      if (c.running) await c.destroy();
+      return false;
+    }
+    if (init && !c.running) {
+      c.start({
+        image: c.images[init.image ?? "base"],
+        entrypoint: ["bash", "-ec", init.command],
+        instance: "standard-2",
+        enableInternet: true,
+      });
+    }
+    if ((init || method === "PATCH") && c.running) await c.setInactivityTimeout(WATCHDOG);
+    return c.running;
   }
 
   async pair() {
@@ -173,11 +200,11 @@ export class Host extends DurableObject {
     else this.kv.delete(`thread:${id}`);
   }
 
-  init(id: string, name: string, kind: Kind, settings?: Settings) {
+  init(id: string, name: string, kind: Kind, settings?: Settings | Runtime) {
     this.kv.put("id", id);
     this.kv.put("name", name);
     this.kv.put("kind", kind);
-    if (settings) this.kv.put("settings", settings);
+    if (settings) this.kv.put("path" in settings ? "settings" : "runtime", settings);
     return this.info();
   }
 
@@ -344,7 +371,8 @@ export class Host extends DurableObject {
     const prior =
       this.snapshot ?? snapshot(yield* attempt(async () => await this.index.tree(this.settings?.path ?? "", id)));
     this.snapshot = undefined;
-    this.snapshot = yield* checkpoint(this.env.FILES, this.index, id, prior, this.transfer);
+    const target = yield* attempt(async () => await bucket(this.settings?.user ?? ""));
+    this.snapshot = yield* checkpoint(target, this.index, id, prior, this.transfer);
     log("debug", "host.saved", { host: id, files: this.snapshot.entries.size });
   }).pipe(Effect.repeat({ while: () => this.kv.get("dirty") === true }));
 
@@ -356,12 +384,14 @@ export class Host extends DurableObject {
     this.kv.delete("dirs");
     this.kv.delete("stopped");
     log("info", "host.boot", { host: id, compute: providerName, restored: entries.length > 0 });
-    if (this.external && settings) {
+    const { runtime } = this;
+    if (!runtime) throw new Missing({ error: "missing host runtime" });
+    if (this.external) {
       const provider = await this.provider();
       await provider.launch(
-        bootstrap(settings.origin, await this.pairKey(), this.external),
+        bootstrap(runtime.origin, await this.pairKey(), this.external),
         (sandbox) => this.kv.put("sandbox", sandbox),
-        settings
+        settings ?? {}
       );
     } else {
       const c = this.box;
@@ -391,7 +421,7 @@ export class Host extends DurableObject {
           throw new Conflict({ error: `Environment setup failed with exit ${result.code}\n${tail}`.trimEnd() });
         }
       }
-      this.snapshot = await Effect.runPromise(restore(this.env.FILES, snapshot(entries), this.transfer));
+      this.snapshot = await Effect.runPromise(restore(await bucket(settings.user), snapshot(entries), this.transfer));
     }
   }
 

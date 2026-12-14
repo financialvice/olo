@@ -27,11 +27,11 @@ import type { E2BOpContext } from "@distilled.cloud/e2b/sandboxes";
 import { Effect, Option, Redacted, Schedule, Stream, Unify } from "effect";
 import { FetchHttpClient } from "effect/http";
 
-import { Conflict } from "./api.ts";
-import type { Environment, ProviderKey } from "./api.ts";
-import { quote } from "./util.ts";
+import { Conflict } from "../api.ts";
+import type { Environment, ProviderKey } from "../api.ts";
+import { quote } from "../util.ts";
 
-export const bootstrap = (url: string, key: string, provider: Provider) => {
+export const bootstrap = (url: string, key: string, provider: Provider | "cloudflare") => {
   const agent = `bun /tmp/agent.js ${quote(`${url.replace(/^http/u, "ws")}/connect`)} /`;
   return `set -euo pipefail
 if [ "$(id -u)" != 0 ]; then sudo -n mkdir -p /work /homes && sudo -n chown "$(id -u)" /work /homes; fi
@@ -42,7 +42,7 @@ bun -e 'const r = await fetch(process.argv[1], {
   headers: { authorization: "Bearer " + Bun.env.OLO_PAIR },
   redirect: "error", signal: AbortSignal.timeout(20000)
 }); if (!r.ok) process.exit(78); await Bun.write("/tmp/agent.js", r)' ${quote(`${url}/agent.js`)} || exit 78
-${provider === "archil" ? `exec ${agent}` : `nohup ${agent} >/tmp/olo.log 2>&1 </dev/null &`}`;
+${provider === "archil" || provider === "cloudflare" ? `exec ${agent}` : `nohup ${agent} >/tmp/olo.log 2>&1 </dev/null &`}`;
 };
 
 type Allocate = (id: string) => void;

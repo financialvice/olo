@@ -46,5 +46,5 @@ EOF
   mv "$tmp/olo.js" "$d/olo.js"
   mv "$tmp/olo" "$bin/olo"
   case ":$PATH:" in *":$bin:"*) ;; *) echo "export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
-  echo 'Run olo connect or olo --help'
+  echo "Run olo $start to sign in."
 )

@@ -7,7 +7,6 @@ import {
   Option,
   Predicate,
   Redacted,
-  Result,
   Schedule,
   Schema,
   SchemaIssue,
@@ -22,14 +21,13 @@ import {
   Multipart,
 } from "effect/http";
 import { HttpApiBuilder, HttpApiError } from "effect/http-api";
-import { createRemoteJWKSet, errors, jwtVerify } from "jose";
 
 import llms from "../docs/dist/llms.txt";
 import {
   Api,
   Auth,
   Conflict,
-  FeedbackLimit,
+  PublicLimit,
   FeedbackText,
   Forbidden,
   Internal,
@@ -44,11 +42,12 @@ import {
   Validate,
 } from "./api.ts";
 import type { Exec } from "./api.ts";
+import { bucket, cloudflare, connectFirst, resources } from "./cloud/cloudflare.ts";
+import { publish } from "./cloud/storage.ts";
 import { hostSettings, unknownResult } from "./host.ts";
 import installer from "./install.txt";
 import { annotate, observe, requestDetails, report } from "./observability.ts";
 import { resource } from "./openai.ts";
-import { publish } from "./storage.ts";
 import type { Attachment } from "./users.ts";
 import { attempt, quote, scoped, sha256, transient } from "./util.ts";
 
@@ -58,12 +57,10 @@ export { Thread } from "./thread.ts";
 export { Key, User } from "./users.ts";
 export { Intercept, Host } from "./host.ts";
 
-const config = env.ACCESS;
 const ownerHash = async () => {
   const key = env.OLO_OWNER_KEY ?? "";
-  return env.OWNER_KEY_HASH ?? (!config && key.length >= 32 ? await sha256(key) : undefined);
+  return env.OWNER_KEY_HASH ?? (key.length >= 32 ? await sha256(key) : undefined);
 };
-const certs = config && createRemoteJWKSet(new URL("/cdn-cgi/access/certs", config.issuer));
 const invalid = (error: string) => Invalid.make({ error });
 const unauthorized = Unauthorized.make({ error: "unauthorized" });
 const internal = (cause: unknown) => {
@@ -81,37 +78,12 @@ const backoff = Schedule.exponential(200).pipe(
   Schedule.tap(({ attempt: retry }) => Effect.sync(() => annotate({ retry })))
 );
 const retryRpc = <A>(run: () => PromiseLike<A>) => attempt(run).pipe(Effect.retry(backoff), Effect.mapError(failure));
-const joseError = Schema.is(Schema.instanceOf(errors.JOSEError));
-const keyErrors = new Set([
-  errors.JOSEError.code,
-  errors.JWKSInvalid.code,
-  errors.JWKInvalid.code,
-  errors.JWKSTimeout.code,
-]);
-const access: (typeof Auth.Service)["access"] = Effect.fn("Auth.access")(function* access(app, { credential }) {
-  const token = Redacted.value(credential);
-  if (!certs || !token || (yield* HttpServerRequest.HttpServerRequest).headers.authorization !== undefined) {
-    return yield* unauthorized;
-  }
-  const verified = yield* Effect.result(attempt(async () => await jwtVerify(token, certs, config)));
-  if (Result.isFailure(verified)) {
-    const cause = verified.failure;
-    if (joseError(cause) && !keyErrors.has(cause.code)) return yield* unauthorized;
-    report("access.unavailable", cause);
-    return HttpServerResponse.jsonUnsafe(Unavailable.make({ error: "Cloudflare Access verification unavailable" }), {
-      status: 503,
-    });
-  }
-  const { payload } = verified.success;
-  if (typeof payload.email !== "string") return yield* unauthorized;
-  return yield* Effect.provideService(app, Principal, payload.email.toLowerCase());
-});
 const bearer: (typeof Auth.Service)["bearer"] = Effect.fn("Auth.bearer")(function* bearer(app, { credential }) {
   const key = Redacted.value(credential);
   if (!key) return yield* unauthorized;
   const hash = yield* Effect.promise(async () => await sha256(key));
   const user =
-    (yield* Effect.promise(ownerHash)) === hash
+    !env.MAIL && (yield* Effect.promise(ownerHash)) === hash
       ? env.OWNER
       : yield* attempt(async () => await objects.Key.getByName(hash).user()).pipe(
           Effect.retry(backoff),
@@ -133,7 +105,7 @@ const ObserveLive = Layer.succeed(Observe, (app, { group, endpoint }) =>
     );
   })
 );
-const AuthLive = Layer.succeed(Auth, { bearer, access, cookie: access });
+const AuthLive = Layer.succeed(Auth, { bearer });
 const explain = SchemaIssue.makeFormatterStandardSchemaV1();
 const validationError = ({ kind, cause }: HttpApiError.HttpApiSchemaError) => {
   const [issue] = explain(cause.issue).issues;
@@ -160,12 +132,14 @@ const system = HttpApiBuilder.group(Api, "system", (h) =>
   h.handleAll({
     health: () => Effect.succeed({ service: "olo" as const }),
     llms: () => origin.pipe(Effect.map((url) => llms.replace("$OLO_URL", url))),
-    install: () => origin.pipe(Effect.map((url) => `url=${quote(url)}\n${installer}`)),
+    install: () =>
+      origin.pipe(Effect.map((url) => `url=${quote(url)}\nstart=${env.MAIL ? "login" : "connect"}\n${installer}`)),
   })
 );
 
-const tenant = Principal.pipe(
-  Effect.map((user) => ({
+const tenant = Effect.all([Principal, origin]).pipe(
+  Effect.map(([user, url]) => ({
+    runtime: { user, origin: url },
     user,
     get index() {
       return objects.User.getByName(user);
@@ -229,21 +203,64 @@ const openai = HttpApiBuilder.group(Api, "openai", (h) =>
 const keys = HttpApiBuilder.group(Api, "keys", (h) =>
   h.handleAll({
     list: () => repeatable(async ({ index }) => await index.list()),
-    mint: ({ payload }) => call(async ({ user, index }) => await index.mint(user, payload?.name)),
+    mint: ({ payload }) => call(async ({ user, index }) => await index.mint(user, payload?.name, payload?.scope)),
     revoke: ({ params }) => call(async ({ index }) => await index.revoke(params.id)),
   })
 );
 
-const FeedbackLimitLive = Layer.succeed(FeedbackLimit, (app) =>
+const PublicLimitLive = Layer.succeed(PublicLimit, (app, { group }) =>
   Effect.gen(function* limit() {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const key = request.headers["cf-connecting-ip"] ?? "local";
+    const key = `${group.identifier}:${request.headers["cf-connecting-ip"] ?? "local"}`;
     const { success } = yield* Effect.tryPromise({
       try: async () => await env.FEEDBACK_LIMIT.limit({ key }),
       catch: internal,
     });
     if (!success) return yield* RateLimited.make({ error: "Try again in a minute." });
     return yield* Effect.provideService(app, HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(32));
+  })
+);
+const authRpc = <A>(run: () => PromiseLike<A>) => attempt(run).pipe(Effect.mapError(internal));
+const codes = () => objects.Key.getByName("login");
+const login = HttpApiBuilder.group(Api, "auth", (h) =>
+  h.handleAll({
+    code: ({ payload, request }) =>
+      Effect.gen(function* send() {
+        if (!env.MAIL) return yield* invalid("This server uses a key. Run olo connect.");
+        const email = payload.email.toLowerCase();
+        const id = crypto.randomUUID();
+        const code = String(Number.parseInt(crypto.randomUUID().slice(0, 8), 16) % 100_000_000).padStart(8, "0");
+        const user = email === env.OWNER ? email : yield* Effect.promise(async () => await sha256(email));
+        const ip = request.headers["cf-connecting-ip"] ?? "local";
+        const reserved = yield* authRpc(
+          async () => await codes().reserve(id, user, await sha256(ip), await sha256(id + code))
+        );
+        if (reserved !== null) return yield* RateLimited.make({ error: reserved });
+        const mail = env.MAIL;
+        yield* Effect.tryPromise({
+          try: async () =>
+            await mail.send({
+              from: { name: "Olo", email: env.SENDER },
+              to: email,
+              subject: "Your Olo sign-in code",
+              text: `Your Olo code is ${code}. It expires in 10 minutes.
+
+Only enter this code where you requested it. If you didn't request a code, ignore this email.`,
+            }),
+          catch: (cause) => {
+            report("auth.delivery_failed", cause);
+            return Unavailable.make({ error: "Could not send a code. Try again in a minute." });
+          },
+        });
+        return { id };
+      }),
+    verify: ({ payload: { id, code, name } }) =>
+      Effect.gen(function* verify() {
+        if (!env.MAIL) return yield* invalid("This server uses a key. Run olo connect.");
+        const user = yield* authRpc(async () => await codes().consume(id, await sha256(id + code)));
+        if (user === null) return yield* Unauthorized.make({ error: "Invalid or expired sign-in code." });
+        return yield* authRpc(async () => await objects.User.getByName(user).mint(user, name));
+      }),
   })
 );
 const inbox = () => objects.User.getByName("feedback");
@@ -310,6 +327,11 @@ const feedback = HttpApiBuilder.group(Api, "feedback", (h) =>
   })
 );
 
+const available = async (t: Tenant) => t.user === env.OWNER || (await t.index.provider("cloudflare")) !== undefined;
+const requireCloud = async (t: Tenant) => {
+  if (!(await available(t))) throw connectFirst();
+  return t.runtime;
+};
 const info = (t: Tenant, name: string) =>
   retryRpc(async () => await t.account(name).info()).pipe(Effect.map((a) => ({ name, ...a })));
 const accounts = HttpApiBuilder.group(Api, "accounts", (h) =>
@@ -321,14 +343,16 @@ const accounts = HttpApiBuilder.group(Api, "accounts", (h) =>
         return yield* Effect.forEach(names, (name) => info(t, name), { concurrency: 8 });
       }),
     get: ({ params }) => tenant.pipe(Effect.flatMap((t) => info(t, params.name))),
-    check: ({ params: { name } }) => call(async (t) => await t.account(name).check(t.user, name)),
+    check: ({ params: { name } }) => call(async (t) => await t.account(name).check(await requireCloud(t), name)),
     put: ({ params: { name }, payload: a, query }) =>
       Effect.gen(function* put() {
         const t = yield* tenant;
         const id = crypto.randomUUID();
+        const runtime = (yield* rpc(async () => await available(t))) ? t.runtime : undefined;
+        if (query.verify && !("auth_mode" in a) && !runtime) return yield* connectFirst();
         const check =
           query.verify && !("auth_mode" in a)
-            ? yield* rpc(async () => await t.account(id).check(t.user, id, a))
+            ? yield* rpc(async () => await t.account(id).check(t.runtime, id, a))
             : undefined;
         if (check?.status === "unavailable") {
           return yield* Unavailable.make({ error: "Sign-in check unavailable. Try again." });
@@ -336,8 +360,8 @@ const accounts = HttpApiBuilder.group(Api, "accounts", (h) =>
         if (check && check.status !== "valid") return yield* invalid(`Credentials ${check.status}`);
         const result = yield* rpc(async () =>
           "auth_mode" in a
-            ? await t.account(name).login(a, t.user, name)
-            : await t.account(name).put(a, t.user, name, undefined, check?.models)
+            ? await t.account(name).login(a, runtime, name)
+            : await t.account(name).put(a, runtime, name, undefined, check?.models)
         );
         if ("error" in result) {
           return yield* result.reauth ? invalid(result.error) : Unavailable.make({ error: result.error });
@@ -371,8 +395,17 @@ const environments = HttpApiBuilder.group(Api, "environments", (h) =>
     list: () => repeatable(async (t) => await t.index.environments()),
     put: ({ params, payload }) => call(async (t) => await t.index.setEnvironment(params.name, payload)),
     remove: ({ params }) => call(async (t) => await t.index.setEnvironment(params.name, null)).pipe(acknowledge),
+    providers: () => repeatable(async (t) => await t.index.providers()),
     connect: ({ params, payload }) =>
-      call(async (t) => await t.index.provider(params.provider, payload)).pipe(acknowledge),
+      call(async (t) => {
+        if (params.provider === "cloudflare") {
+          if (t.user === env.OWNER) {
+            throw new Conflict({ error: "This deployment already uses your Cloudflare account." });
+          }
+          await cloudflare(payload).check();
+        }
+        await t.index.provider(params.provider, payload);
+      }).pipe(acknowledge),
     disconnect: ({ params }) => call(async (t) => await t.index.provider(params.provider, null)).pipe(acknowledge),
   })
 );
@@ -385,7 +418,8 @@ const files = HttpApiBuilder.group(Api, "files", (h) =>
         if (file?.blob === undefined) throw new Missing({ error: "file not found" });
         if (file.bytes === 0) return new Uint8Array();
         const range = { offset: file.offset ?? 0, length: file.bytes };
-        const object = await env.FILES.get(file.blob, { range });
+        const target = await bucket(t.user);
+        const object = await target.get(file.blob, { range });
         return object?.body;
       }).pipe(
         Effect.repeat({ while: Predicate.isUndefined, times: 3 }),
@@ -400,11 +434,17 @@ const files = HttpApiBuilder.group(Api, "files", (h) =>
         const blob = crypto.randomUUID();
         const bytes = typeof payload === "string" ? new TextEncoder().encode(payload) : new Uint8Array(payload);
         const hash = await sha256(bytes);
-        await env.FILES.put(blob, bytes);
+        const target = await bucket(t.user);
+        await target.put(blob, bytes);
         await publish(
           t.index,
           [[path, blob]],
-          async () => await t.index.file(path, { path, bytes: bytes.length, mode: 420, blob, hash })
+          async () =>
+            await t.index.file(
+              path,
+              { path, bytes: bytes.length, mode: 420, blob, hash },
+              "url" in target ? target.url : undefined
+            )
         );
         return { ok: true };
       }),
@@ -475,7 +515,9 @@ const hosts = HttpApiBuilder.group(Api, "hosts", (h) =>
         annotate({ host: id, harness });
         const params = new URLSearchParams({ user: t.user, account, harness });
         if (query.host === undefined) {
-          yield* retryRpc(async () => await t.host(id).init(id, scoped(t.user, id), "container"));
+          yield* retryRpc(
+            async () => await t.host(id).init(id, scoped(t.user, id), "container", await requireCloud(t))
+          );
           params.set("temporary", "true");
         }
         return HttpServerResponse.raw(
@@ -558,12 +600,12 @@ const threads = HttpApiBuilder.group(Api, "threads", (h) =>
 );
 
 const routes = HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
-  Layer.provide([system, keys, accounts, openai, hosts, threads, feedback, environments, files]),
-  Layer.provide([ObserveLive, AuthLive, ValidateLive, FeedbackLimitLive, HttpServer.layerServices]),
+  Layer.provide([system, login, keys, accounts, openai, hosts, threads, feedback, environments, files]),
+  Layer.provide([ObserveLive, AuthLive, ValidateLive, PublicLimitLive, HttpServer.layerServices]),
   Layer.merge(
     HttpRouter.cors({
       exposedHeaders: ["x-request-id", "x-olo-request-id", "retry-after"],
-      allowedHeaders: ["authorization", "content-type", "cf-access-token"],
+      allowedHeaders: ["authorization", "content-type"],
     })
   )
 );
@@ -572,6 +614,7 @@ const { handler } = HttpRouter.toWebHandler(routes, { disableLogger: true, route
 export default {
   fetch: observe(async (req) => {
     const url = new URL(req.url);
+    if (url.pathname.startsWith("/_cloudflare")) return await resources(req, url.pathname);
     if (url.pathname === "/agent.js" || url.pathname === "/connect") {
       const hex = /^Bearer (?<id>[a-f0-9]{64})\./u.exec(req.headers.get("authorization") ?? "")?.groups?.id;
       if (hex === undefined) return Response.json({ error: "invalid pairing" }, { status: 401 });

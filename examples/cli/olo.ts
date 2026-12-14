@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 
 import { controlPlaneUrl, DEFAULT_REGION } from "@distilled.cloud/archil/Credentials";
 import { BunRuntime, BunServices, BunSocket } from "@effect/platform-bun";
@@ -27,7 +27,7 @@ import { Socket } from "effect/socket";
 
 import { host as serve } from "../../agent/host.ts";
 import { install } from "../../agent/install.ts";
-import { Api, CodexLogin, HarnessName, Msg, NewThread, Reference, Unauthorized } from "../../src/api.ts";
+import { Api, CodexLogin, HarnessName, Code, Email, Msg, NewThread, Reference, Unauthorized } from "../../src/api.ts";
 import { CliOutput } from "../../src/wire.ts";
 import type { CliInput, CliStart } from "../../src/wire.ts";
 import { client, connection, http, pages, server } from "../client.ts";
@@ -94,9 +94,9 @@ const defaults = ConfigProvider.layerAdd(
   Effect.gen(function* load() {
     const { OLO_URL, OLO_KEY, OLO_PAIR, OLO_INSTALL_URL } = process.env;
     const fs = yield* FileSystem.FileSystem;
-    if (OLO_URL === undefined && OLO_KEY === undefined && OLO_PAIR === undefined && (yield* fs.exists(saved))) {
+    if (OLO_KEY === undefined && OLO_PAIR === undefined && (yield* fs.exists(saved))) {
       const [url, key] = (yield* fs.readFileString(saved)).split("\n");
-      return ConfigProvider.fromEnvRecord({ OLO_URL: url, OLO_KEY: key });
+      if (OLO_URL === undefined || OLO_URL === url) return ConfigProvider.fromEnvRecord({ OLO_URL: url, OLO_KEY: key });
     }
     return ConfigProvider.fromEnvRecord({ OLO_URL: OLO_INSTALL_URL });
   })
@@ -205,11 +205,34 @@ const computeKey = Effect.fnUntraced(function* computeKey(service: "archil" | "e
   if (check.status !== 200) return yield* Effect.fail(`${name} key check failed (HTTP ${check.status})`);
   return login.region === undefined ? { apiKey: login.apiKey } : login;
 });
+const save = Effect.fnUntraced(function* save(origin: string, key: string, id = "") {
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.makeDirectory(configHome, { recursive: true, mode: 0o700 });
+  const temp = yield* fs.makeTempFileScoped({ directory: configHome });
+  yield* fs.chmod(temp, 0o600);
+  yield* fs.writeFileString(temp, `${origin}\n${key}\n${id}\n`);
+  yield* fs.rename(temp, saved);
+  return yield* Console.log(`Connected to ${origin}`);
+});
+const attach = Effect.fnUntraced(function* attach(
+  origin: string,
+  target: string,
+  worker: Effect.Success<typeof client>
+) {
+  if (origin === target) return yield* Effect.fail("Connect a separate private Olo Worker.");
+  const message = `Let ${target} use Containers and R2 on ${origin}?`;
+  if (!(yield* Prompt.Confirm({ message }))) return yield* Console.log("Cancelled");
+  const { environments } = yield* client;
+  const grant = yield* worker.keys.mint({ payload: { name: `Olo · ${target}`, scope: "cloudflare" } });
+  yield* environments
+    .connect({ params: { provider: "cloudflare" }, payload: { url: origin, apiKey: grant.key } })
+    .pipe(Effect.onError(() => worker.keys.revoke({ params: { id: grant.id } }).pipe(Effect.ignore)));
+  return yield* Console.log(`Connected Cloudflare to ${target}. Revoke key ${grant.id} on ${origin} to stop access.`);
+});
 const connect = Command.make(
   "connect",
   { service: Argument.Literals("service", ["cloudflare", "archil", "e2b"]).pipe(Argument.withDefault(undefined)) },
   Effect.fn(function* connect({ service }) {
-    const fs = yield* FileSystem.FileSystem;
     if (service === "e2b" || service === "archil") {
       const { origin } = yield* connection;
       const { environments } = yield* client;
@@ -251,16 +274,13 @@ const connect = Command.make(
     }
     const key = provided ?? Redacted.value(yield* Prompt.Hidden({ message: `Olo key for ${origin}` })).trim();
     const config = ConfigProvider.fromEnvRecord({ OLO_URL: origin, OLO_KEY: key });
-    yield* client.pipe(
-      Effect.flatMap((api) => api.keys.list()),
-      Effect.provide(ConfigProvider.layer(config))
-    );
-    yield* fs.makeDirectory(configHome, { recursive: true, mode: 0o700 });
-    const temp = yield* fs.makeTempFileScoped({ directory: configHome });
-    yield* fs.chmod(temp, 0o600);
-    yield* fs.writeFileString(temp, `${origin}\n${key}\n`);
-    yield* fs.rename(temp, saved);
-    return yield* Console.log(`Connected to ${origin}`);
+    const worker = yield* client.pipe(Effect.provide(ConfigProvider.layer(config)));
+    yield* worker.keys.list();
+    if (setup) {
+      const target = yield* Effect.option(connection);
+      if (Option.isSome(target)) return yield* attach(origin, target.value.origin, worker);
+    }
+    return yield* save(origin, key);
   })
 ).pipe(
   Command.withDescription("Connect to Olo, deploy on Cloudflare, or link Archil or E2B"),
@@ -271,7 +291,7 @@ const connect = Command.make(
     },
     {
       command: "olo connect cloudflare",
-      description: "Deploy Olo in your Cloudflare account. Set OLO_OWNER_KEY during setup.",
+      description: "Link Containers and R2 to your signed-in account, or deploy a private server.",
     },
     { command: "olo connect e2b", description: "Link E2B to your Olo account." },
     { command: "olo connect archil", description: "Link Archil to your Olo account." },
@@ -312,20 +332,73 @@ const credentials = Effect.fnUntraced(function* credentials(harness: HarnessName
   );
   return { harness, files: { [path]: file } } as const;
 });
+const validate = (schema: Schema.Codec<string>, message: string) => (input: string) => {
+  const value = input.trim();
+  return Schema.is(schema)(value) ? Effect.succeed(value) : Effect.fail(message);
+};
+const emailLogin = Effect.fnUntraced(function* emailLogin() {
+  const baseUrl = yield* server(
+    process.env.OLO_URL ?? process.env.OLO_INSTALL_URL ?? "https://olo.clad-health.workers.dev"
+  );
+  const { auth } = yield* HttpApiClient.make(Api, { baseUrl });
+  const email = yield* Prompt.String({
+    message: `Email for ${baseUrl}`,
+    validate: validate(Email, "Enter a valid email address"),
+  });
+  const { id } = yield* auth.code({ payload: { email } });
+  const name = `CLI on ${hostname()}`.slice(0, 80);
+  const verify = Effect.gen(function* verify() {
+    const code = Redacted.value(
+      yield* Prompt.Hidden({ message: `Code sent to ${email}`, validate: validate(Code, "Enter eight digits") })
+    );
+    return yield* auth.verify({ payload: { id, code, name } });
+  });
+  const device = yield* verify.pipe(
+    Effect.retry({
+      times: 4,
+      while: (error) =>
+        Schema.is(Unauthorized)(error) ? Console.error(error.error).pipe(Effect.as(true)) : Effect.succeed(false),
+    })
+  );
+  yield* save(baseUrl, device.key, device.id);
+});
+const logout = Command.make(
+  "logout",
+  {},
+  Effect.fn(function* logout() {
+    const fs = yield* FileSystem.FileSystem;
+    if (!(yield* fs.exists(saved))) return yield* Console.log("No saved connection.");
+    const [url, key, id] = (yield* fs.readFileString(saved)).split("\n");
+    const signedIn = id !== undefined && id.length > 0;
+    if (signedIn) {
+      yield* client.pipe(
+        Effect.flatMap(({ keys }) => keys.revoke({ params: { id } })),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({ OLO_URL: url, OLO_KEY: key }))),
+        Effect.catchTag("Unauthorized", () => Effect.void)
+      );
+    }
+    yield* fs.remove(saved);
+    return yield* Console.log(
+      signedIn ? `Signed out of ${url}` : "Forgot the saved connection. The supplied key is still valid."
+    );
+  })
+).pipe(Command.withDescription("Forget the saved connection and revoke this device’s email sign-in"));
 const login = Command.make(
   "login",
-  { harness: provider },
+  { harness: provider.pipe(Argument.withDefault(undefined)) },
   Effect.fn(function* loginAccount({ harness }) {
-    const { accounts } = yield* client;
+    if (harness === undefined) return yield* emailLogin();
+    const { accounts, environments } = yield* client;
     const name = Option.getOrElse((yield* root).account, () => harness);
-    yield* accounts.list();
+    const providers = yield* environments.providers();
+    const verify = harness !== "codex" && providers.includes("cloudflare");
     yield* Console.error(`This saves the ${name} login on ${(yield* connection).origin}.`);
-    if (harness !== "codex") yield* Console.error(`Verifying ${name} will use one short cloud turn.`);
+    if (verify) yield* Console.error(`Verifying ${name} will use one short cloud turn.`);
     const payload = yield* credentials(harness);
-    const result = yield* accounts.put({ params: { name }, payload, query: { verify: "true" } });
-    yield* Console.log(JSON.stringify(result));
+    const result = yield* accounts.put({ params: { name }, payload, query: verify ? { verify: "true" } : {} });
+    return yield* Console.log(JSON.stringify(result));
   })
-).pipe(Command.withDescription("Save a Codex, Claude Code or Antigravity login on your Olo server"));
+).pipe(Command.withDescription("Sign in to Olo by email, or add a native agent login"));
 
 const { stdin, stdout, stderr } = process;
 const size = () => ({ cols: stdout.columns || 80, rows: stdout.rows || 24 });
@@ -405,7 +478,9 @@ const scope = {
 };
 const promptText = Argument.String("text");
 const describe = (error: unknown) => {
-  if (Schema.is(Unauthorized)(error)) return "Invalid Olo key. Check OLO_URL and OLO_KEY or run olo connect.";
+  if (Schema.is(Unauthorized)(error) && error.error === "unauthorized") {
+    return "Invalid Olo key. Run olo login or olo connect.";
+  }
   const details = typeof error === "object" && error !== null && "error" in error ? error.error : String(error);
   return Socket.isSocketError(error) ? error.reason.message : String(details);
 };
@@ -429,6 +504,19 @@ const control = (action: "interrupt" | "end", description: string) =>
       );
     })
   ).pipe(Command.withDescription(description));
+const serveHost = Effect.fnUntraced(function* serveHost() {
+  const pair = process.env.OLO_PAIR;
+  if (pair !== undefined) return yield* serve({ url: (yield* Config.URL("OLO_URL")).origin, pair });
+  const { origin } = yield* connection;
+  const { hosts } = yield* client;
+  const { host } = yield* root;
+  const message = `Allow your Olo account at ${origin} to run commands as you on this machine?`;
+  if (!(yield* Prompt.Confirm({ message, initial: false }))) return yield* Console.log("Cancelled");
+  const id = Option.isSome(host) ? host.value : (yield* hosts.create({ payload: { kind: "remote" } })).id;
+  const { key } = yield* hosts.pair({ params: { id } });
+  yield* Console.error(`Host ${id}. Reconnect with olo --host ${id} serve`);
+  return yield* serve({ url: origin, pair: key });
+});
 const olo = root.pipe(
   Command.withSubcommands([
     ...HarnessName.literals.map((name) =>
@@ -438,12 +526,10 @@ const olo = root.pipe(
     ),
     connect,
     login,
-    Command.make("serve", {}, () =>
-      Config.all({ url: Config.URL("OLO_URL"), pair: Config.Redacted("OLO_PAIR") }).pipe(
-        Effect.mapError(() => "Set OLO_URL and OLO_PAIR to run a paired host."),
-        Effect.flatMap(({ url, pair }) => serve({ url: url.origin, pair: Redacted.value(pair) }))
-      )
-    ).pipe(Command.withDescription("Run this machine as a host with OLO_PAIR (allows remote commands)")),
+    logout,
+    Command.make("serve", {}, serveHost).pipe(
+      Command.withDescription("Pair this machine or use OLO_PAIR to run a host server")
+    ),
     Command.make("accounts", {}, () => json((api) => api.accounts.list())).pipe(
       Command.withDescription("List accounts and models")
     ),

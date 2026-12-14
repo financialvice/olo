@@ -4,7 +4,17 @@ import { Effect, Request, RequestResolver, Schema } from "effect";
 
 import { indexThread, listThreads } from "../reylo/dist/queries.ts";
 import { Conflict, DEFAULT_IDLE, Invalid, Missing, ThreadSummary } from "./api.ts";
-import type { Environment, EventQuery, FeedbackItem, Host, ListThreads, ProviderKey, RecordedEvent } from "./api.ts";
+import type {
+  Environment,
+  EventQuery,
+  FeedbackItem,
+  Host,
+  ListThreads,
+  Provider,
+  ProviderKey,
+  RecordedEvent,
+} from "./api.ts";
+import { cloudflare, connectFirst } from "./cloud/cloudflare.ts";
 import { Journal } from "./events.ts";
 import { sha256 } from "./util.ts";
 
@@ -34,6 +44,7 @@ interface KeyInfo {
   name: string | null;
   created: number;
   hash: string;
+  scope?: "cloudflare";
 }
 
 type Events = ReadonlyArray<typeof RecordedEvent.Type>;
@@ -59,7 +70,7 @@ export class User extends DurableObject {
     const settings = this.kv.get<Environment>(`env:${environment}`);
     if (!settings) throw new Missing({ error: "environment not found" });
     const { compute = "cloudflare", image, idleTimeout = DEFAULT_IDLE } = settings;
-    if (compute === "cloudflare" && image !== undefined && !this.env.IMAGES.split(",").includes(image)) {
+    if (compute === "cloudflare" && image !== undefined && this.owner && !this.env.IMAGES.split(",").includes(image)) {
       throw new Invalid({ error: "Unknown Cloudflare image binding" });
     }
     if (compute !== "cloudflare" && this.provider(compute) === undefined) {
@@ -68,15 +79,33 @@ export class User extends DurableObject {
     return { ...settings, compute, environment, idleTimeout };
   }
 
+  get owner() {
+    return this.ctx.id.equals(this.ctx.exports.User.idFromName(this.env.OWNER));
+  }
+  providers() {
+    const names: Array<Provider> = ["cloudflare", "archil", "e2b", "daytona"];
+    return names.filter((name) => (name === "cloudflare" && this.owner) || this.provider(name) !== undefined);
+  }
   provider(name: string, key?: ProviderKey | null) {
     const field = `provider:${name}`;
     if (key?.region !== undefined && (name !== "archil" || !Object.hasOwn(REGIONS, key.region))) {
       throw new Invalid({ error: `Only Archil takes a region. Choose ${Object.keys(REGIONS).join(", ")}.` });
     }
     if (key !== undefined) {
-      if ([...this.kv.list<string>({ prefix: "using:" })].some(([, v]) => v === name)) {
+      if (name === "cloudflare" && this.owner) {
+        throw new Conflict({ error: "This account already owns the deployment’s Cloudflare resources." });
+      }
+      if (key !== null && (name === "cloudflare") !== (key.url !== undefined)) {
+        throw new Invalid({ error: "Only Cloudflare requires a Worker URL." });
+      }
+      const renewing = key?.url !== undefined && key.url === this.kv.get("storage");
+      if (
+        !renewing &&
+        [...this.kv.list<string>({ prefix: "using:" })].some(([, v]) => name === "cloudflare" || v === name)
+      ) {
         throw new Conflict({ error: "provider in use" });
       }
+      if (key?.url !== undefined && !renewing) this.useStorage(key.url);
       if (key === null) this.kv.delete(field);
       else this.kv.put(field, key);
     }
@@ -84,7 +113,15 @@ export class User extends DurableObject {
     return typeof value === "string" ? { apiKey: value } : value;
   }
 
+  private useStorage(url: string) {
+    if (["fs:", "sessions:"].some((prefix) => [...this.kv.list({ prefix, limit: 1 })].length > 0)) {
+      throw new Conflict({ error: "Reconnect the Worker that holds your files." });
+    }
+    this.kv.put("storage", url);
+  }
+
   mount(id: string, path: string, compute: string) {
+    if (!this.owner && this.provider("cloudflare") === undefined) throw connectFirst();
     if (compute !== "cloudflare" && this.provider(compute) === undefined) {
       throw new Missing({ error: "provider key not found" });
     }
@@ -171,13 +208,17 @@ export class User extends DurableObject {
   }
   private discard(garbage: Array<string>) {
     for (let i = 0; i < garbage.length; i += 1000) {
-      this.ctx.waitUntil(this.env.FILES.delete(garbage.slice(i, i + 1000)));
+      const target = this.owner ? this.env.FILES : cloudflare(this.provider("cloudflare"));
+      this.ctx.waitUntil(target.delete(garbage.slice(i, i + 1000)));
     }
   }
-  file(path: string, entry?: Entry) {
+  file(path: string, entry?: Entry, storage?: string) {
     const key = `fs:${path}`;
     const old = this.kv.get<Entry>(key);
     if (entry) {
+      if (!this.owner && storage !== this.provider("cloudflare")?.url) {
+        throw new Conflict({ error: "Storage changed during upload. Retry the request." });
+      }
       this.writable(path);
       if ((old && old.blob === undefined) || [...this.kv.list({ prefix: `${key}/`, limit: 1 })].length) {
         throw new Conflict({ error: "path conflict" });
@@ -209,6 +250,9 @@ export class User extends DurableObject {
     if (!recursive && entries.length) throw new Conflict({ error: "Directory not empty. Use recursive=true." });
     const file = this.kv.get<Entry>(key);
     if (file) entries.push([key, file]);
+    if (entries.some(([, entry]) => entry.blob !== undefined) && !this.owner && !this.provider("cloudflare")) {
+      throw connectFirst();
+    }
     const garbage: Array<string> = [];
     for (const [k, entry] of entries) {
       this.kv.delete(k);
@@ -240,10 +284,13 @@ export class User extends DurableObject {
     return this.kv.get<Array<KeyInfo>>("keys") ?? [];
   }
 
-  async mint(user: string, name?: string) {
+  async mint(user: string, name?: string, scope?: "cloudflare") {
+    if (scope && (user !== this.env.OWNER || this.env.MAIL)) {
+      throw new Invalid({ error: "Issue Cloudflare keys on a private deployment." });
+    }
     const key = `olo_${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll("-", "");
-    const info = { id: crypto.randomUUID(), name: name ?? null, created: Date.now(), hash: await sha256(key) };
-    await this.ctx.exports.Key.getByName(info.hash).bind(user);
+    const info = { id: crypto.randomUUID(), name: name ?? null, created: Date.now(), hash: await sha256(key), scope };
+    await this.ctx.exports.Key.getByName(info.hash).bind(user, scope);
     this.kv.put("keys", [...this.keys, info]);
     return { id: info.id, name: info.name, key };
   }
@@ -347,7 +394,7 @@ export class User extends DurableObject {
   }
 
   list() {
-    return this.keys.map((k) => ({ id: k.id, name: k.name, created: k.created }));
+    return this.keys.map((k) => ({ id: k.id, name: k.name, created: k.created, ...(k.scope && { scope: k.scope }) }));
   }
 
   async revoke(id: string) {
@@ -361,15 +408,54 @@ export class User extends DurableObject {
   }
 }
 
+interface Challenge {
+  id: string;
+  user: string;
+  ip: string;
+  hash: string;
+  time: number;
+  remaining: number;
+}
+
 export class Key extends DurableObject {
   kv = this.ctx.storage.kv;
 
-  bind(user: string | null) {
-    if (user === null) this.kv.delete("user");
-    else this.kv.put("user", user);
+  get challenges() {
+    return (this.kv.get<Array<Challenge>>("codes") ?? []).filter((c) => Date.now() - c.time < 86_400_000);
   }
 
-  user() {
-    return this.kv.get<string>("user") ?? null;
+  reserve(id: string, user: string, ip: string, hash: string) {
+    const codes = this.challenges;
+    const time = Date.now();
+    if (codes.length >= 25) return "Daily sign-in email limit reached. Try again later.";
+    if (codes.some((c) => c.user === user && time - c.time < 60_000)) {
+      return "Wait a minute before requesting another code.";
+    }
+    if (codes.filter((c) => (c.user === user || c.ip === ip) && time - c.time < 3_600_000).length >= 5) {
+      return "Too many codes requested. Try again in an hour.";
+    }
+    this.kv.put("codes", [...codes, { id, user, ip, hash, time, remaining: 5 }]);
+    return null;
+  }
+
+  consume(id: string, hash: string) {
+    const codes = this.challenges;
+    const c = codes.find((item) => item.id === id);
+    if (!c || c.remaining === 0 || Date.now() - c.time >= 600_000) return null;
+    const valid = c.hash === hash;
+    c.remaining = valid ? 0 : c.remaining - 1;
+    this.kv.put("codes", codes);
+    return valid ? c.user : null;
+  }
+
+  bind(user: string | null, scope: "user" | "cloudflare" = "user") {
+    if (user === null) {
+      this.kv.delete("user");
+      this.kv.delete("cloudflare");
+    } else this.kv.put(scope, user);
+  }
+
+  user(scope: "user" | "cloudflare" = "user") {
+    return this.kv.get<string>(scope) ?? null;
   }
 }

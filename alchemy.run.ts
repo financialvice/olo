@@ -1,4 +1,4 @@
-import { Container, DurableObject, R2, Worker, Workers, providers } from "@alchemy.run/cloudflare";
+import { Container, DurableObject, Email, R2, Worker, Workers, providers } from "@alchemy.run/cloudflare";
 import type { InferEnv } from "@alchemy.run/cloudflare";
 import { AlchemyContext, Stack, Stage, localState } from "alchemy";
 import { Config, Effect, Redacted, Schema } from "effect";
@@ -9,15 +9,14 @@ const positive = (name: string, fallback: number) =>
   Config.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10_080 })), name).pipe(
     Config.withDefault(fallback)
   );
-const team = Config.schema(Schema.String.check(Schema.isPattern(/^[a-z0-9-]+$/u)), "OLO_ACCESS_TEAM");
 const base = Container("base", { schedulingPolicy: "durable_object", context: "./agent", dockerfile: "Dockerfile" });
 
 const api = Effect.gen(function* stack() {
   const { dev } = yield* AlchemyContext;
   const prod = !dev && (yield* Stage) === "prod";
-  const access = dev ? undefined : yield* team.pipe(Config.withDefault(undefined));
+  const sender = yield* Config.NonEmptyString("OLO_SENDER").pipe(Config.withDefault(undefined));
   const ownerKey =
-    access === undefined
+    sender === undefined
       ? yield* Config.schema(Schema.Redacted(Schema.String.check(Schema.isMinLength(32))), "OLO_OWNER_KEY")
       : undefined;
   const logLevel = yield* Config.schema(
@@ -38,19 +37,14 @@ const api = Effect.gen(function* stack() {
     Container(name, { context, dockerfile: "Dockerfile", schedulingPolicy: "durable_object" })
   );
   const bindings = {
-    ACCESS:
-      access === undefined
-        ? null
-        : {
-            issuer: `https://${access}.cloudflareaccess.com`,
-            audience: yield* Config.NonEmptyString("OLO_ACCESS_AUD"),
-          },
+    SENDER: sender ?? "",
+    MAIL: sender === undefined ? null : yield* Email.SendEmail("MAIL", { allowedSenderAddresses: [sender] }),
     IMAGES: ["base", ...Object.keys(images)].join(","),
     LOG_LEVEL: logLevel,
     FILES: R2.Bucket("Files"),
     FEEDBACK_DAILY_BYTES: (yield* positive("OLO_FEEDBACK_DAILY_MIB", 64)) * 1024 * 1024,
     VERSION: Workers.VersionMetadata(),
-    OWNER: access === undefined ? "local" : (yield* Config.NonEmptyString("OLO_FEEDBACK_OWNER")).toLowerCase(),
+    OWNER: sender === undefined ? "local" : (yield* Config.NonEmptyString("OLO_OWNER")).trim().toLowerCase(),
     FEEDBACK_LIMIT: Workers.RateLimit("FEEDBACK_LIMIT", {
       namespaceId: 864_201,
       simple: { limit: yield* positive("OLO_FEEDBACK_PER_MINUTE", 10), period: 60 },
@@ -72,7 +66,7 @@ const api = Effect.gen(function* stack() {
       logs: { enabled: logLevel !== "off", persist: true, invocationLogs: false },
       traces: { enabled: sampling > 0, headSamplingRate: sampling, persist: true },
     },
-    compatibility: { date: "2026-12-04", flags: ["nodejs_als"] },
+    compatibility: { date: "2026-12-04", flags: ["nodejs_als", "global_fetch_strictly_public"] },
     env:
       ownerKey === undefined
         ? bindings
