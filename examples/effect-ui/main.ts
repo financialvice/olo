@@ -1,31 +1,21 @@
-import { Effect, Layer, Option, Schema, Stream } from "effect";
+import { Effect, Layer, Option, Result, Schema, Stream } from "effect";
 import { AsyncResult } from "effect/reactivity";
 import { Command, Component, Route, Router, Subscription, UiSchema } from "effect/ui";
 import type { View } from "effect/ui";
 import { BrowserHost, BrowserRouter, Html } from "effect/ui/html";
 
-import {
-  Accounts,
-  Call,
-  Copy,
-  Event,
-  Keys,
-  Mint,
-  Output,
-  Reload,
-  Sessions,
-  Workspaces,
-  follow,
-  signedOut,
-} from "./olo.ts";
-import type { Account, Agent, Session, Workspace } from "./olo.ts";
+import { HarnessName, Kind } from "../../src/api.ts";
+import { Accounts, Call, Copy, Event, Keys, Mint, Output, Reload, Threads, Hosts, follow, signedOut } from "./olo.ts";
+import type { Action, Account, Agent, Thread, Host } from "./olo.ts";
 
 const AppRoute = Route.union({
   Home: Route.make("/"),
   Keys: Route.make("/keys"),
-  NewSession: Route.make("/new", { search: { workspace: Schema.optional(Schema.String) } }),
-  Workspace: Route.make("/w/:id", { params: { id: Schema.String } }),
-  Session: Route.make("/s/:id", { params: { id: Schema.String } }),
+  NewThread: Route.make("/new", {
+    search: { host: Schema.optional(Schema.String), cwd: Schema.optional(Schema.String) },
+  }),
+  Host: Route.make("/w/:id", { params: { id: Schema.String } }),
+  Thread: Route.make("/s/:id", { params: { id: Schema.String } }),
   NotFound: Route.make("/*"),
 });
 type AppRoute = typeof AppRoute.Type;
@@ -45,13 +35,14 @@ const brief = (v: Schema.Json | undefined) =>
 const compact = (o: Readonly<Record<string, string>>) =>
   Object.fromEntries(Object.entries(o).filter(([, v]) => v !== ""));
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const wsState = (w: Workspace) => {
+const hostState = (w: Host) => {
   if (w.kind === "remote") return w.connected ? "connected" : "offline";
   if (w.running) return "running";
   return w.paused ? "paused" : "stopped";
 };
-const wsLabel = (w: Workspace) => `${w.kind === "remote" ? "remote" : "cloud"} · ${wsState(w)}`;
-const up = (w: Workspace) => (w.running || w.connected ? "●" : "○");
+const hostName = (w: Host) => (w.kind === "remote" ? (w.hostname ?? short(w.id)) : short(w.id));
+const hostLabel = (w: Host) => `${w.kind === "remote" ? "remote" : "cloud"} · ${hostState(w)}`;
+const up = (w: Host) => (w.running || w.connected ? "●" : "○");
 const list = <A>(r: AsyncResult.AsyncResult<ReadonlyArray<A>, string>) => AsyncResult.getOrElse(r, () => []);
 const always = { args: () => ({}) };
 
@@ -62,10 +53,11 @@ const link = <M>(h: Html.H<M>, href: string, text: string) => h.a.attr("href", h
 const button = <M>(h: Html.H<M>, text: string, msg: M, disabled = false) =>
   h.button.disabled(disabled).on("click", msg).children(text);
 const call = <A, B>(
-  req: { readonly method: string; readonly path: string; readonly body?: Schema.Json },
+  action: Action,
   ok: (r: { readonly id: string }) => A,
   fail: (r: { readonly error: string }) => B
-) => Call.make(req).pipe(Command.match({ onSuccess: (id) => ok({ id }), onFailure: (error) => fail({ error }) }));
+) =>
+  Call.make({ action }).pipe(Command.match({ onSuccess: (id) => ok({ id }), onFailure: (error) => fail({ error }) }));
 const mint = <A, B>(name: string, ok: (r: { readonly key: string }) => A, fail: (r: { readonly error: string }) => B) =>
   Mint.make({ name }).pipe(Command.match({ onSuccess: (key) => ok({ key }), onFailure: (error) => fail({ error }) }));
 
@@ -110,7 +102,7 @@ const pickers = <M>(
   };
 };
 
-const WorkspaceMsg = UiSchema.TaggedEnum({
+const HostMsg = UiSchema.TaggedEnum({
   Pause: {},
   Delete: {},
   Deleted: {},
@@ -120,38 +112,40 @@ const WorkspaceMsg = UiSchema.TaggedEnum({
   Done: {},
   Failed: { error: Schema.String },
 });
-const connect = (id: string) =>
-  [`curl -fsSL ${location.origin}/connect | OLO_KEY=`, ` OLO_WORKSPACE=${id} sh`] as const;
-const WorkspacePage = Html.component({
-  name: "WorkspacePage",
+const HostPage = Html.component({
+  name: "HostPage",
   props: Schema.Struct({ id: Schema.String }),
   model: Schema.Struct({ key: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) }),
-  message: WorkspaceMsg,
-  queries: { workspaces: { query: Workspaces, ...always }, sessions: { query: Sessions, ...always } },
+  message: HostMsg,
+  queries: { hosts: { query: Hosts, ...always }, threads: { query: Threads, ...always } },
 }).make({
   init: () => ({ key: null, error: null }),
   update: ($, msg) => {
     const { id } = $.props;
-    const run = (method: string, path: string, ok: WorkspaceMsg) =>
-      $.evolve({ error: null }).run(call({ method, path: `/workspaces/${id}${path}` }, () => ok, WorkspaceMsg.Failed));
-    return WorkspaceMsg.match(msg, {
-      Pause: () => run("POST", "/pause", WorkspaceMsg.Done()),
-      Delete: () => run("DELETE", "", WorkspaceMsg.Deleted()),
+    const run = (_tag: "pause" | "destroy", ok: HostMsg) =>
+      $.evolve({ error: null }).run(call({ _tag, id }, () => ok, HostMsg.Failed));
+    return HostMsg.match(msg, {
+      Pause: () => run("pause", HostMsg.Done()),
+      Delete: () => run("destroy", HostMsg.Deleted()),
       Deleted: () => $.run(home()),
       Connect: () =>
-        $.evolve({ error: null }).run(mint(`workspace ${short(id)}`, WorkspaceMsg.Connected, WorkspaceMsg.Failed)),
+        $.evolve({ error: null }).run(
+          Mint.make({ name: "", host: id }).pipe(
+            Command.match({
+              onSuccess: (key) => HostMsg.Connected({ key }),
+              onFailure: (error) => HostMsg.Failed({ error }),
+            })
+          )
+        ),
       Connected: ({ key }) => $.evolve({ key }),
-      Copy: () => {
-        const [before, after] = connect(id);
-        return $.run(Copy.make({ text: `${before}${$.model.key ?? ""}${after}` }));
-      },
+      Copy: () => $.run(Copy.make({ text: $.model.key ?? "" })),
       Done: () => $.model,
       Failed: ({ error }) => $.evolve({ error }),
     });
   },
   view: (h, { key, error }) => {
     const { id } = h.props;
-    const w = list(h.queries.workspaces).find((x) => x.id === id);
+    const w = list(h.queries.hosts).find((x) => x.id === id);
     if (w === undefined) return page(h, [h.h1.class("mono").children(id)], [h.p.class("muted").children("loading…")]);
     const busy = h.isRunning(Call);
     const offline = w.kind === "remote" && !w.connected;
@@ -159,44 +153,55 @@ const WorkspacePage = Html.component({
       h,
       [
         h.h1.class("mono").children(`${up(w)} ${id}`),
-        w.kind !== "remote" && w.running && button(h, "Pause", WorkspaceMsg.Pause(), busy),
-        h.details(h.summary("Delete"), button(h, "Delete workspace and its files", WorkspaceMsg.Delete(), busy)),
+        w.kind !== "remote" && w.running && button(h, "Pause", HostMsg.Pause(), busy),
+        h.details(
+          h.summary("Delete"),
+          button(
+            h,
+            w.kind === "remote" ? "Disconnect host and keep files" : "Delete host and its files",
+            HostMsg.Delete(),
+            busy
+          )
+        ),
       ],
       [
         failed(h, error),
         h.table(
           h.tbody(
             h.tr(h.td("kind"), h.td(w.kind === "remote" ? "your machine" : "cloud container")),
-            h.tr(h.td("status"), h.td(wsState(w))),
+            h.tr(h.td("status"), h.td(hostState(w))),
             h.tr(h.td("directory"), h.td(w.cwd ?? "—")),
-            h.tr(h.td("sessions"), h.td(String(list(h.queries.sessions).filter((s) => s.workspace === id).length)))
+            h.tr(h.td("threads"), h.td(String(list(h.queries.threads).filter((s) => s.host === id).length)))
           )
         ),
-        offline && key === null && h.p(button(h, "Create connect command", WorkspaceMsg.Connect(), h.isRunning(Mint))),
-        offline && key !== null && h.p("Run this on the machine you want to use (this page updates once it connects):"),
+        offline && key === null && h.p(button(h, "Create pairing key", HostMsg.Connect(), h.isRunning(Mint))),
+        offline &&
+          key !== null &&
+          h.p(
+            "Give this key to the host app on your machine. Pairing allows your Olo account to run commands as you. Creating a new key revokes the previous one."
+          ),
         offline &&
           key !== null &&
           h.p
             .class("cmd")
-            .children(
-              h.code(connect(id)[0], h.span.class("secret").children(key), connect(id)[1]),
-              " ",
-              button(h, "Copy", WorkspaceMsg.Copy())
-            ),
-        offline && key !== null && h.p.class("muted").children("It contains a new API key and is shown only once."),
-        h.p(link(h, AppRoute.NewSession.href({ search: { workspace: id } }), "New session here")),
+            .children(h.code(h.span.class("secret").children(key)), " ", button(h, "Copy", HostMsg.Copy())),
+        offline &&
+          key !== null &&
+          h.details(h.summary("Terminal setup"), h.code(`curl -fsSL "$OLO_URL/install" | OLO_PAIR="$PAIRING_KEY" sh`)),
+        h.p(link(h, AppRoute.NewThread.href({ search: { host: id } }), "New thread here")),
       ]
     );
   },
 });
-type WorkspaceMsg = typeof WorkspaceMsg.Type;
+type HostMsg = typeof HostMsg.Type;
 
 const Form = Schema.Struct({
-  harness: Schema.String,
+  harness: HarnessName,
   account: Schema.String,
   model: Schema.String,
   effort: Schema.String,
-  workspace: Schema.String,
+  host: Schema.String,
+  cwd: Schema.String,
   text: Schema.String,
 });
 type Form = typeof Form.Type;
@@ -207,19 +212,19 @@ const NewMsg = UiSchema.TaggedEnum({
   Failed: { error: Schema.String },
 });
 const accountFor = (accounts: ReadonlyArray<Account>, f: Form) => {
-  const mine = accounts.filter((a) => a.harness === null || a.harness === f.harness);
+  const mine = accounts.filter((a) => a.harness === f.harness);
   const account = mine.find((a) => a.name === f.account) ?? mine.find((a) => a.name === f.harness) ?? mine[0];
   return { mine, account };
 };
-const NewSessionPage = Html.component({
-  name: "NewSession",
-  props: Schema.Struct({ workspace: Schema.String }),
+const NewThreadPage = Html.component({
+  name: "NewThread",
+  props: Schema.Struct({ host: Schema.String, cwd: Schema.String }),
   model: Schema.Struct({ form: Form, error: Schema.NullOr(Schema.String) }),
   message: NewMsg,
-  queries: { accounts: { query: Accounts, ...always }, workspaces: { query: Workspaces, ...always } },
+  queries: { accounts: { query: Accounts, ...always }, hosts: { query: Hosts, ...always } },
 }).make({
   init: ($) => ({
-    form: { harness: "claude", account: "", model: "", effort: "", workspace: $.props.workspace, text: "" },
+    form: { harness: "claude", account: "", model: "", effort: "", host: $.props.host, cwd: $.props.cwd, text: "" },
     error: null,
   }),
   update: {
@@ -230,24 +235,29 @@ const NewSessionPage = Html.component({
       if (input === "") return $.model;
       const { account } = accountFor(list($.queries.accounts), form);
       const { model, effort } = resolve(account, form);
-      const agent = compact({ harness: form.harness, model, effort });
-      const body = { agent, account: account?.name ?? "", input, ...compact({ workspace: form.workspace }) };
+      const agent = { harness: form.harness, ...compact({ model, effort }) };
+      const body = {
+        agent,
+        account: account?.name,
+        input,
+        ...compact({ host: form.host, cwd: form.cwd.trim() }),
+      };
       return $.evolve({ error: null }).run(
-        call({ method: "POST", path: "/sessions", body }, NewMsg.Started, NewMsg.Failed)
+        call({ _tag: "createThread", payload: body }, NewMsg.Started, NewMsg.Failed)
       );
     },
-    Started: ($, { id }) => $.run(Nav.Session.push({ params: { id } }).pipe(Command.asNoop)),
+    Started: ($, { id }) => $.run(Nav.Thread.push({ params: { id } }).pipe(Command.asNoop)),
     Failed: ($, { error }) => $.evolve({ error }),
   },
   view: (h, { form, error }) => {
     const { mine, account } = accountFor(list(h.queries.accounts), form);
     const set = (patch: Partial<Form>) => NewMsg.Changed({ form: { ...form, ...patch } });
     const pick = pickers(h, account, form, (p) => set(p));
-    const workspaces = list(h.queries.workspaces).map((w) => option(w.id, `${short(w.id)} · ${wsLabel(w)}`));
+    const hosts = list(h.queries.hosts).map((w) => option(w.id, `${hostName(w)} · ${hostLabel(w)}`));
     const reset = { model: "", effort: "" };
     return page(
       h,
-      [h.h1("New session")],
+      [h.h1("New thread")],
       [
         h.p(
           h.label(
@@ -256,7 +266,7 @@ const NewSessionPage = Html.component({
               h,
               form.harness,
               ["claude", "codex", "agy"].map((n) => option(n)),
-              (harness) => set({ harness, account: "", ...reset })
+              (harness) => set({ harness: Schema.decodeUnknownSync(HarnessName)(harness), account: "", ...reset })
             )
           ),
           " ",
@@ -276,12 +286,24 @@ const NewSessionPage = Html.component({
         ),
         h.p(
           h.label(
-            "workspace ",
-            select(h, form.workspace, [option("", "new cloud workspace"), ...workspaces], (workspace) =>
-              set({ workspace })
-            )
+            "host ",
+            select(h, form.host, [option("", "new cloud host"), ...hosts], (host) => set({ host, cwd: "" }))
           )
         ),
+        h.p(
+          h.label(
+            "folder ",
+            h.input
+              .attrs({ placeholder: "New folder for this thread", size: "32" })
+              .value(form.cwd)
+              .on("input", ({ value }) => set({ cwd: value }))
+          )
+        ),
+        h.p
+          .class("muted")
+          .children(
+            "Use an absolute path or a folder under the host’s work directory. Threads in the same folder share edits."
+          ),
         h.textarea
           .attrs({ rows: "6", placeholder: "What should the agent do? (⌘↵ to start)", autofocus: "" })
           .value(form.text)
@@ -289,14 +311,14 @@ const NewSessionPage = Html.component({
           .on("keydown", ({ key, meta, ctrl }) => (key === "Enter" && (meta || ctrl) ? NewMsg.Start() : undefined), {
             preventDefault: true,
           }),
-        h.p(button(h, "Start session", NewMsg.Start(), h.isRunning(Call))),
+        h.p(button(h, "Start thread", NewMsg.Start(), h.isRunning(Call))),
         failed(h, error),
       ]
     );
   },
 });
 
-const hidden = new Set(["session.created", "turn.started", "session.idle"]);
+const hidden = new Set(["thread.created", "turn.started", "thread.idle"]);
 const describe = (message: Schema.Json | undefined) =>
   Option.match(Schema.decodeUnknownOption(Output)(message), {
     onNone: () => brief(message),
@@ -318,14 +340,13 @@ const describe = (message: Schema.Json | undefined) =>
   });
 const stepOf = ({ type, data: d }: Event) => {
   if (type === "agent.output") return describe(d.message);
-  if (type === "hook") return `hook ${d.on ?? ""} ${d.error ?? ""}`;
   if (type === "agent.ready") {
-    return `${d.runtime ?? ""} ready${d.resumed === true ? " (resumed)" : ""} · ${d.startup_ms}ms`;
+    return `${d.runtime ?? ""} ready${d.resumed ? " (resumed)" : ""} · ${d.startup_ms}ms`;
   }
-  if (type === "workspace.ready") return `workspace ready · ${d.ms}ms`;
+  if (type === "host.ready") return `host ready · ${d.ms}ms`;
   return `${type} ${brief(d)}`;
 };
-const secs = (d: Event["data"]) => `${((d.duration_ms ?? 0) / 1000).toFixed(1)}s`;
+const secs = (d: { duration_ms: number }) => `${(d.duration_ms / 1000).toFixed(1)}s`;
 const markdown = <M>(h: Html.H<M>, text: string) =>
   text
     .split(/```[\w-]*\n?/u)
@@ -336,8 +357,8 @@ const markdown = <M>(h: Html.H<M>, text: string) =>
     );
 const said = <M>(h: Html.H<M>, { type, data: d }: Event) => {
   if (type === "message") return h.div.class("you").children(d.text ?? "");
-  if (type === "session.error") return h.p.class("err").children(brief(d.message));
-  if (type === "session.ended") return h.p.class("muted").children("session ended");
+  if (type === "thread.error") return h.p.class("err").children(brief(d.message));
+  if (type === "thread.ended") return h.p.class("muted").children("thread ended");
   if (type === "agent.updated") {
     return h.p.class("muted").children(`→ ${d.agent?.model ?? ""} ${d.agent?.effort ?? ""}`);
   }
@@ -376,24 +397,42 @@ const status = (ended: boolean, running: boolean) => {
 };
 const stateOf = (events: ReadonlyArray<Event>) => {
   let agent: Agent | undefined;
-  let workspace = "";
+  let host = "";
+  let cwd = "";
   let account = "";
+  let waiting = false;
   let running = false;
   let ended = false;
   let title = "";
   for (const { type, data } of events) {
-    agent = data.agent ?? agent;
-    workspace = data.workspace ?? workspace;
-    account = data.account ?? account;
-    if (type === "turn.started") running = true;
-    if (type === "turn.completed" || type === "session.idle") running = false;
-    if (type === "session.ended") ended = true;
+    if (type === "thread.created" || type === "agent.updated") ({ agent } = data);
+    if (type === "thread.created") {
+      ({ host, cwd, account } = data);
+    }
+    if (type === "agent.updated" && data.account !== undefined) ({ account } = data);
+    if (type === "host.disconnected") waiting = true;
+    if (type === "host.reconnected" || type === "host.ready") waiting = false;
+    if (type === "message" || type === "turn.started") running = true;
+    if (type === "thread.idle") {
+      running = false;
+      waiting = false;
+    }
+    if (type === "thread.ended") ended = true;
     if (type === "message" && title === "") title = data.text ?? "";
   }
-  return { agent, workspace, account, ended, running: running && !ended, title: title === "" ? "untitled" : title };
+  return {
+    agent,
+    host,
+    cwd,
+    account,
+    ended,
+    waiting,
+    running: running && !ended,
+    title: title === "" ? "untitled" : title,
+  };
 };
 
-const SessionMsg = UiSchema.TaggedEnum({
+const ThreadMsg = UiSchema.TaggedEnum({
   Received: { events: Schema.Array(Event) },
   Typed: { text: Schema.String },
   Send: {},
@@ -403,25 +442,25 @@ const SessionMsg = UiSchema.TaggedEnum({
   Done: {},
   Failed: { error: Schema.String },
 });
-const SessionPage = Html.component({
-  name: "SessionPage",
+const ThreadPage = Html.component({
+  name: "ThreadPage",
   props: Schema.Struct({ id: Schema.String }),
   model: Schema.Struct({ events: Schema.Array(Event), draft: Schema.String, error: Schema.NullOr(Schema.String) }),
-  message: SessionMsg,
+  message: ThreadMsg,
   queries: { accounts: { query: Accounts, ...always } },
 }).make({
   init: () => ({ events: [], draft: "", error: null }),
   update: ($, msg) => {
-    const run = (method: string, path: string, body?: Schema.Json) =>
-      call({ method, path: `/sessions/${$.props.id}${path}`, body }, () => SessionMsg.Done(), SessionMsg.Failed);
+    const { id } = $.props;
+    const run = (action: Action) => call(action, () => ThreadMsg.Done(), ThreadMsg.Failed);
     const text = $.model.draft.trim();
-    return SessionMsg.match(msg, {
+    return ThreadMsg.match(msg, {
       Received: ({ events }) => $.evolve({ events: (e) => [...e, ...events] }),
       Typed: ({ text: draft }) => $.evolve({ draft }),
-      Send: () => (text === "" ? $.model : $.evolve({ draft: "" }).run(run("POST", "/messages", { text }))),
-      Switch: ({ model, effort }) => $.run(run("PATCH", "", compact({ model, effort }))),
-      Interrupt: () => $.run(run("POST", "/interrupt", {})),
-      End: () => $.run(run("DELETE", "")),
+      Send: () => (text === "" ? $.model : $.evolve({ draft: "" }).run(run({ _tag: "message", id, text }))),
+      Switch: ({ model, effort }) => $.run(run({ _tag: "update", id, payload: compact({ model, effort }) })),
+      Interrupt: () => $.run(run({ _tag: "interrupt", id })),
+      End: () => $.run(run({ _tag: "end", id })),
       Done: () => $.evolve({ error: null }),
       Failed: ({ error }) => $.evolve({ error }),
     });
@@ -430,14 +469,20 @@ const SessionPage = Html.component({
     Subscription.make("events", props.id, (id) =>
       follow(id).pipe(
         Stream.filter((batch) => batch.length > 0),
-        Stream.map((batch) => SessionMsg.Received({ events: batch }))
+        Stream.result,
+        Stream.map(
+          Result.match({
+            onSuccess: (events) => ThreadMsg.Received({ events }),
+            onFailure: (error) => ThreadMsg.Failed({ error }),
+          })
+        )
       )
     ),
   ],
   view: (h, m) => {
-    const { agent, workspace, account: name, ended, running, title } = stateOf(m.events);
+    const { agent, host, cwd, account: name, ended, waiting, running, title } = stateOf(m.events);
     const account = list(h.queries.accounts).find((a) => a.name === name);
-    const pick = pickers(h, account, agent ?? {}, (p) => SessionMsg.Switch(p));
+    const pick = pickers(h, account, agent ?? {}, (p) => ThreadMsg.Switch(p));
     return page(
       h,
       [
@@ -446,11 +491,11 @@ const SessionPage = Html.component({
         h.span.class("muted").children(name),
         !ended && pick.model,
         !ended && pick.effort,
-        workspace !== "" &&
-          link(h, AppRoute.Workspace.href({ params: { id: workspace } }), short(workspace)).class("mono"),
-        h.span.class("muted").children(status(ended, running).label),
-        !ended && button(h, "Interrupt", SessionMsg.Interrupt(), !running),
-        !ended && h.details(h.summary("End"), button(h, "End session", SessionMsg.End())),
+        host !== "" && link(h, AppRoute.Host.href({ params: { id: host } }), short(host)).class("mono"),
+        host !== "" && link(h, AppRoute.NewThread.href({ search: { host, cwd } }), "+ same folder").attr("title", cwd),
+        h.span.class("muted").children(waiting && !ended ? "waiting for host" : status(ended, running).label),
+        !ended && button(h, "Interrupt", ThreadMsg.Interrupt(), !running),
+        !ended && h.details(h.summary("End"), button(h, "End thread", ThreadMsg.End())),
       ],
       [h.lazy(transcript, m.events), failed(h, m.error)]
     )
@@ -461,13 +506,13 @@ const SessionPage = Html.component({
             .attrs({ rows: "2", placeholder: "Message (↵ send, ⇧↵ newline)", autofocus: "" })
             .disabled(ended)
             .value(m.draft)
-            .on("input", ({ value }) => SessionMsg.Typed({ text: value }))
+            .on("input", ({ value }) => ThreadMsg.Typed({ text: value }))
             .on(
               "keydown",
-              ({ key, shift, composing }) => (key === "Enter" && !shift && !composing ? SessionMsg.Send() : undefined),
+              ({ key, shift, composing }) => (key === "Enter" && !shift && !composing ? ThreadMsg.Send() : undefined),
               { preventDefault: true }
             ),
-          button(h, "Send", SessionMsg.Send(), ended)
+          button(h, "Send", ThreadMsg.Send(), ended)
         )
       );
   },
@@ -494,9 +539,7 @@ const KeysPage = Html.component({
     Mint: ($) => $.evolve({ error: null }).run(mint($.model.name.trim(), KeysMsg.Minted, KeysMsg.Failed)),
     Minted: ($, { key }) => $.evolve({ key, name: "" }),
     Revoke: ($, { id }) =>
-      $.evolve({ error: null }).run(
-        call({ method: "DELETE", path: `/keys/${id}` }, () => KeysMsg.Done(), KeysMsg.Failed)
-      ),
+      $.evolve({ error: null }).run(call({ _tag: "revoke", id }, () => KeysMsg.Done(), KeysMsg.Failed)),
     Copy: ($) => $.run(Copy.make({ text: $.model.key ?? "" })),
     Done: ($) => $.model,
     Failed: ($, { error }) => $.evolve({ error }),
@@ -541,17 +584,17 @@ const KeysPage = Html.component({
   },
 });
 
-const focusOf = (route: AppRoute, sessions: ReadonlyArray<Session>) => {
-  if (route._tag === "Workspace") return route.params.id;
-  if (route._tag === "NewSession") return route.search.workspace ?? "";
-  if (route._tag !== "Session") return "";
+const focusOf = (route: AppRoute, threads: ReadonlyArray<Thread>) => {
+  if (route._tag === "Host") return route.params.id;
+  if (route._tag === "NewThread") return route.search.host ?? "";
+  if (route._tag !== "Thread") return "";
   const { id } = route.params;
-  return sessions.find((s) => s.id === id)?.workspace ?? "";
+  return threads.find((s) => s.id === id)?.host ?? "";
 };
 const AppMsg = UiSchema.TaggedEnum({
   Routed: { route: AppRoute },
   Reload: {},
-  Create: { kind: Schema.String },
+  Create: { kind: Kind },
   Created: { id: Schema.String },
   Failed: { error: Schema.String },
 });
@@ -561,7 +604,7 @@ const App = Html.component({
   props: AppProps,
   model: Schema.Struct({ ...AppProps.fields, error: Schema.NullOr(Schema.String) }),
   message: AppMsg,
-  queries: { workspaces: { query: Workspaces, ...always }, sessions: { query: Sessions, ...always } },
+  queries: { hosts: { query: Hosts, ...always }, threads: { query: Threads, ...always } },
 })
   .make({
     init: ($) => ({ ...$.props, error: null }),
@@ -569,43 +612,41 @@ const App = Html.component({
       Routed: ($, { route }) => $.evolve({ route }),
       Reload: ($) => $.run(Reload.make()),
       Create: ($, { kind }) =>
-        $.evolve({ error: null }).run(
-          call({ method: "POST", path: "/workspaces", body: { kind } }, AppMsg.Created, AppMsg.Failed)
-        ),
-      Created: ($, { id }) => $.run(Nav.Workspace.push({ params: { id } }).pipe(Command.asNoop)),
+        $.evolve({ error: null }).run(call({ _tag: "createHost", kind }, AppMsg.Created, AppMsg.Failed)),
+      Created: ($, { id }) => $.run(Nav.Host.push({ params: { id } }).pipe(Command.asNoop)),
       Failed: ($, { error }) => $.evolve({ error }),
     },
     subscriptions: ({ model }) => [Router.subscription(AppRoute, model.route, (route) => AppMsg.Routed({ route }))],
     view: (h, { route, error: failure }) => {
-      const workspaces = list(h.queries.workspaces);
-      const sessions = list(h.queries.sessions);
-      const focus = focusOf(route, sessions);
-      const sid = route._tag === "Session" ? route.params.id : "";
-      const mine = sessions.filter((s) => focus === "" || s.workspace === focus);
+      const hosts = list(h.queries.hosts);
+      const threads = list(h.queries.threads);
+      const focus = focusOf(route, threads);
+      const sid = route._tag === "Thread" ? route.params.id : "";
+      const mine = threads.filter((s) => route._tag !== "Host" || s.host === focus);
       const error = Option.getOrElse(
-        Option.orElse(AsyncResult.error(h.queries.sessions), () => AsyncResult.error(h.queries.workspaces)),
+        Option.orElse(AsyncResult.error(h.queries.threads), () => AsyncResult.error(h.queries.hosts)),
         () => failure
       );
       if (error === signedOut) {
         const reload = h.a.attr("href", "").on("click", AppMsg.Reload(), { preventDefault: true });
-        return page(h, [h.h1("olo")], [h.p(signedOut, " ", reload.children("Reload to sign in again."))]);
+        return page(h, [h.h1("olo")], [h.p(signedOut, " ", reload.children("Check OLO_KEY and reload."))]);
       }
       const welcome = page(
         h,
         [h.h1("olo")],
-        [h.p(link(h, AppRoute.NewSession.href(), "Start a new session"), " or pick one on the left.")]
+        [h.p(link(h, AppRoute.NewThread.href(), "Start a new thread"), " or pick one on the left.")]
       );
       const main = AppRoute.match(route, {
         Home: () => welcome,
         NotFound: () => welcome,
         Keys: () => KeysPage(h, { key: "keys" }),
-        NewSession: ({ search }) =>
-          NewSessionPage(h, {
-            key: `new:${search.workspace ?? ""}`,
-            props: { workspace: search.workspace ?? "" },
+        NewThread: ({ search }) =>
+          NewThreadPage(h, {
+            key: `new:${search.host ?? ""}:${search.cwd ?? ""}`,
+            props: { host: search.host ?? "", cwd: search.cwd ?? "" },
           }),
-        Workspace: ({ params }) => WorkspacePage(h, { key: `w:${params.id}`, props: { id: params.id } }),
-        Session: ({ params }) => SessionPage(h, { key: `s:${params.id}`, props: { id: params.id } }),
+        Host: ({ params }) => HostPage(h, { key: `w:${params.id}`, props: { id: params.id } }),
+        Thread: ({ params }) => ThreadPage(h, { key: `s:${params.id}`, props: { id: params.id } }),
       });
       return h.div
         .class("app")
@@ -613,41 +654,41 @@ const App = Html.component({
           h.aside(
             h.p(link(h, AppRoute.Home.href(), "olo"), " ", link(h, AppRoute.Keys.href(), "keys")),
             failed(h, error),
-            h.h2("Workspaces"),
+            h.h2("Hosts"),
             h.p(
               button(h, "+ cloud", AppMsg.Create({ kind: "container" }), h.isRunning(Call)),
               " ",
               button(h, "+ my machine", AppMsg.Create({ kind: "remote" }), h.isRunning(Call))
             ),
             h.ul(
-              workspaces.length === 0
+              hosts.length === 0
                 ? h.li.class("muted").children("none yet")
-                : workspaces.map((w) =>
+                : hosts.map((w) =>
                     h.li
                       .key(w.id)
                       .children(
-                        link(h, AppRoute.Workspace.href({ params: { id: w.id } }), `${up(w)} ${short(w.id)}`).class(
+                        link(h, AppRoute.Host.href({ params: { id: w.id } }), `${up(w)} ${hostName(w)}`).class(
                           w.id === focus && "on"
                         ),
                         " ",
-                        h.small.class("muted").children(wsLabel(w))
+                        h.small.class("muted").children(hostLabel(w))
                       )
                   )
             ),
             h.h2(
-              "Sessions ",
-              link(h, AppRoute.NewSession.href(focus === "" ? {} : { search: { workspace: focus } }), "+ new")
+              "Threads ",
+              link(h, AppRoute.NewThread.href(route._tag === "Host" ? { search: { host: focus } } : {}), "+ new")
             ),
             h.ul(
               mine.length === 0
-                ? h.li.class("muted").children(focus === "" ? "none yet" : "none in this workspace")
+                ? h.li.class("muted").children(focus === "" ? "none yet" : "none on this host")
                 : mine.map((s) =>
                     h.li
                       .key(s.id)
                       .children(
                         link(
                           h,
-                          AppRoute.Session.href({ params: { id: s.id } }),
+                          AppRoute.Thread.href({ params: { id: s.id } }),
                           `${status(s.status === "ended", s.running).dot} ${s.title ?? "untitled"}`
                         ).class(s.id === sid && "on"),
                         " ",
@@ -661,9 +702,7 @@ const App = Html.component({
     },
   })
   .pipe(
-    Component.provide(
-      Layer.mergeAll(Workspaces.layer, Sessions.layer, Accounts.layer, Keys.layer, Call.layer, Mint.layer)
-    )
+    Component.provide(Layer.mergeAll(Hosts.layer, Threads.layer, Accounts.layer, Keys.layer, Call.layer, Mint.layer))
   );
 
 BrowserHost.mount(

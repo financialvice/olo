@@ -1,6 +1,7 @@
+import { existsSync } from "node:fs";
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 
-import { Schema } from "effect";
+import { Cache, Duration, Effect, Exit, Schedule, Schema } from "effect";
 
 import versions from "./harnesses.json" with { type: "json" };
 
@@ -33,9 +34,11 @@ const steps: Record<Name, (dir: string) => Promise<void>> = {
     const url = `https://downloads.claude.ai/claude-code-releases/${versions.claude}`;
     const [m, r] = await Promise.all([get(`${url}/manifest.json`), get(`${url}/${os}-${cpu}/claude`)]);
     const sum = manifest(await m.json()).platforms[`${os}-${cpu}`]?.checksum;
-    const bin = new Uint8Array(await r.arrayBuffer());
-    if (new Bun.CryptoHasher("sha256").update(bin).digest("hex") !== sum) throw new Error("claude: bad checksum");
-    await Bun.write(`${dir}/claude`, bin);
+    const file = Bun.file(`${dir}/claude`);
+    await Bun.write(file, r);
+    const hash = new Bun.CryptoHasher("sha256");
+    for await (const chunk of file.stream()) hash.update(chunk);
+    if (hash.digest("hex") !== sum) throw new Error("claude: bad checksum");
     await chmod(`${dir}/claude`, 0o755);
   },
   codex: async (dir) => {
@@ -49,23 +52,41 @@ const steps: Record<Name, (dir: string) => Promise<void>> = {
   },
   agy: async (dir) => {
     const url = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${versions.agy}`;
-    await untar(`${url}/${os}-${cpu}/cli_${os}_${cpu}.tar.gz`, dir);
+    await untar(`${url}/${os}-${arm ? "arm" : cpu}/cli_${mac ? "mac" : os}_${cpu}.tar.gz`, dir);
     await rename(`${dir}/antigravity`, `${dir}/agy`);
   },
 };
 
-const one = async (name: Name) => {
-  const dir = `${cache}/${name}/${versions[name]}`;
-  if (await Bun.file(`${dir}/${name}`).exists()) return dir;
-  const tmp = `${dir}.${process.pid}`;
-  await rm(tmp, { recursive: true, force: true });
-  await mkdir(tmp, { recursive: true });
-  await steps[name](tmp);
-  await rename(tmp, dir);
-  return dir;
+const bin = (name: Name) => `${cache}/${name}/${versions[name]}`;
+const one = Effect.fn("Install.harness")(
+  function* installOne(name: Name) {
+    const dir = bin(name);
+    if (yield* Effect.promise(async () => await Bun.file(`${dir}/${name}`).exists())) return dir;
+    const tmp = `${dir}.${crypto.randomUUID()}`;
+    yield* Effect.acquireRelease(
+      Effect.promise(async () => await mkdir(tmp, { recursive: true })),
+      () => Effect.promise(async () => await rm(tmp, { recursive: true, force: true }))
+    );
+    yield* Effect.tryPromise(async () => await steps[name](tmp));
+    yield* Effect.promise(async () => await rename(tmp, dir));
+    return dir;
+  },
+  Effect.scoped,
+  Effect.retry({ times: 2, schedule: Schedule.exponential("1 second") })
+);
+
+const harnesses: ReadonlyArray<Name> = ["claude", "codex", "agy"];
+export const bins = harnesses.map(bin);
+export const missing = () => harnesses.filter((name) => !existsSync(`${bin(name)}/${name}`));
+const installs = Effect.runSync(
+  Cache.makeWith(one, {
+    capacity: harnesses.length,
+    timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+  })
+);
+export const install = (target: string) => {
+  const name = harnesses.find((n) => n === target);
+  return name === undefined ? Effect.fail(new Error("Unknown harness")) : Cache.get(installs, name);
 };
 
-export const install = async () =>
-  await Promise.all((mac ? (["claude", "codex"] as const) : (["claude", "codex", "agy"] as const)).map(one));
-
-if (import.meta.main) await install();
+if (import.meta.main) await Effect.runPromise(Effect.forEach(harnesses, one, { concurrency: "unbounded" }));

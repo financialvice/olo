@@ -4,10 +4,11 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "strict": true,
+    "noUncheckedIndexedAccess": true,
     "noEmit": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
-    "types": []
+    "types": ["@cloudflare/workers-types"]
   },
-  "include": ["src", "cloudflare.config.ts", ".cloudflare/types", "node_modules/@types/node/async_hooks.d.ts"]
+  "include": ["src", "alchemy.run.ts", "node_modules/@types/node/async_hooks.d.ts"]
 }

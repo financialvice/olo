@@ -1,68 +1,29 @@
 import { Duration, Effect, Option, Schema, Stream } from "effect";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { HttpApiClient } from "effect/http-api";
 import { Command, Component, Query } from "effect/ui";
 
-const str = Schema.optional(Schema.String);
-const num = Schema.optional(Schema.Number);
-const json = Schema.optional(Schema.Json);
-const nullable = Schema.optional(Schema.NullOr(Schema.String));
+import {
+  Account,
+  AgentPatch,
+  Api,
+  Host,
+  Key,
+  Kind,
+  NewThread,
+  RecordedEvent as Event,
+  ThreadSummary,
+} from "../../src/api.ts";
+import { pages } from "../client.ts";
 
-const Model = Schema.Struct({
-  id: Schema.String,
-  name: Schema.String,
-  efforts: Schema.Array(Schema.String),
-  default: Schema.optional(Schema.Boolean),
-  effort: str,
-});
-export const Account = Schema.Struct({
-  name: Schema.String,
-  harness: Schema.NullOr(Schema.String),
-  models: Schema.Array(Model),
-});
+export { Event };
+export type { Agent } from "../../src/api.ts";
 export type Account = typeof Account.Type;
-export const Workspace = Schema.Struct({
-  id: Schema.String,
-  kind: Schema.String,
-  running: Schema.Boolean,
-  connected: Schema.Boolean,
-  paused: Schema.Boolean,
-  cwd: Schema.NullOr(Schema.String),
-});
-export type Workspace = typeof Workspace.Type;
-const Agent = Schema.Struct({ harness: Schema.String, model: str, effort: str });
-export type Agent = typeof Agent.Type;
-export const Session = Schema.Struct({
-  id: Schema.String,
-  workspace: Schema.String,
-  agent: Agent,
-  account: Schema.String,
-  status: Schema.String,
-  running: Schema.Boolean,
-  title: Schema.NullOr(Schema.String),
-  updated: Schema.NullOr(Schema.Number),
-});
-export type Session = typeof Session.Type;
-const Data = Schema.Struct({
-  text: str,
-  result: nullable,
-  error: nullable,
-  duration_ms: num,
-  cost_usd: Schema.optional(Schema.NullOr(Schema.Number)),
-  message: json,
-  agent: Schema.optional(Agent),
-  workspace: str,
-  account: str,
-  on: str,
-  runtime: str,
-  resumed: Schema.optional(Schema.Boolean),
-  startup_ms: num,
-  ms: num,
-  line: str,
-  reason: str,
-  server: str,
-  status: str,
-});
-export const Event = Schema.Struct({ seq: Schema.Number, type: Schema.String, data: Data });
+export type Host = typeof Host.Type;
+export type Thread = typeof ThreadSummary.Type;
 export type Event = typeof Event.Type;
+const str = Schema.optional(Schema.String);
+const json = Schema.optional(Schema.Json);
 const Part = Schema.Struct({ type: Schema.String, text: str, name: str, input: json, content: json });
 export const Output = Schema.Struct({
   type: str,
@@ -77,40 +38,39 @@ export const Output = Schema.Struct({
 });
 
 export const signedOut = "Signed out.";
-const Failure = Schema.fromJsonString(Schema.Struct({ error: Schema.String }));
+const client = HttpApiClient.make(Api, {
+  baseUrl: location.origin,
+  transformClient: HttpClient.mapRequest(HttpClientRequest.setHeader("content-type", "application/json")),
+}).pipe(Effect.provide(FetchHttpClient.layer), Effect.runSync);
 
-const send = <S extends Schema.Codec<unknown, unknown>>(schema: S, method: string, path: string, body?: Schema.Json) =>
-  Effect.gen(function* run() {
-    const res = yield* Effect.tryPromise({
-      try: async () => {
-        const r = await fetch(path, {
-          method,
-          headers: { "content-type": "application/json" },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        return { ok: r.ok, status: r.status, text: await r.text() };
-      },
-      catch: String,
-    });
-    if (res.status === 401) return yield* Effect.fail(signedOut);
-    if (!res.ok) {
-      const error = Schema.decodeUnknownOption(Failure)(res.text).pipe(Option.map((f) => f.error));
-      return yield* Effect.fail(Option.getOrElse(error, () => `${method} ${path}: ${res.status}`));
-    }
-    return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(res.text).pipe(Effect.mapError(String));
-  });
+const failure = (cause: unknown) => {
+  if (typeof cause !== "object" || cause === null) return String(cause);
+  if ("_tag" in cause && cause._tag === "Unauthorized") return signedOut;
+  return "error" in cause ? String(cause.error) : "Request failed";
+};
+const request = Effect.mapError(failure);
 
 const live = { error: Schema.String, staleTime: 0, refetchInterval: Duration.seconds(3) };
 
-export class Workspaces extends Query.Service<Workspaces>()("olo/Workspaces", {
-  success: Schema.Array(Workspace),
+export class Hosts extends Query.Service<Hosts>()("olo/Hosts", {
+  success: Schema.Array(Host),
   ...live,
 }) {
-  static readonly layer = this.toLayer(() => send(Schema.Array(Workspace), "GET", "/workspaces"));
+  static readonly layer = this.toLayer(() => client.hosts.list().pipe(request));
 }
 
-export class Sessions extends Query.Service<Sessions>()("olo/Sessions", { success: Schema.Array(Session), ...live }) {
-  static readonly layer = this.toLayer(() => send(Schema.Array(Session), "GET", "/sessions"));
+const limit = 500;
+export class Threads extends Query.Service<Threads>()("olo/Threads", {
+  success: Schema.Array(ThreadSummary),
+  ...live,
+}) {
+  static readonly layer = this.toLayer(() =>
+    Stream.paginate("", (before) =>
+      client.threads
+        .list({ query: before ? { limit, before } : { limit } })
+        .pipe(Effect.map((page) => [page, Option.fromNullishOr(page[limit - 1]?.id)] as const))
+    ).pipe(Stream.runCollect, request)
+  );
 }
 
 export class Accounts extends Query.Service<Accounts>()("olo/Accounts", {
@@ -118,43 +78,65 @@ export class Accounts extends Query.Service<Accounts>()("olo/Accounts", {
   error: Schema.String,
   staleTime: Duration.minutes(1),
 }) {
-  static readonly layer = this.toLayer(() => send(Schema.Array(Account), "GET", "/accounts"));
+  static readonly layer = this.toLayer(() => client.accounts.list().pipe(request));
 }
-
-export const Key = Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String), created: Schema.Number });
 
 export class Keys extends Query.Service<Keys>()("olo/Keys", {
   success: Schema.Array(Key),
   error: Schema.String,
   staleTime: 0,
 }) {
-  static readonly layer = this.toLayer(() => send(Schema.Array(Key), "GET", "/keys"));
+  static readonly layer = this.toLayer(() => client.keys.list().pipe(request));
 }
 
 export class Mint extends Command.Service<Mint>()("olo/Mint", {
-  args: { name: Schema.String },
+  args: { name: Schema.String, host: str },
   success: Schema.String,
   error: Schema.String,
   invalidates: () => [Keys],
 }) {
-  static readonly layer = this.toLayer(({ name }) =>
-    send(Schema.Struct({ key: Schema.String }), "POST", "/keys", name === "" ? {} : { name }).pipe(
-      Effect.map((r) => r.key)
-    )
+  static readonly layer = this.toLayer(({ name, host }) =>
+    Effect.gen(function* issue() {
+      const result =
+        host === undefined
+          ? yield* client.keys.mint({ payload: { name } })
+          : yield* client.hosts.pair({ params: { id: host } });
+      return result.key;
+    }).pipe(request)
   );
 }
 
-const Created = Schema.Struct({ id: str });
-
+const Action = Schema.TaggedUnion({
+  createHost: { kind: Kind },
+  pause: { id: Schema.String },
+  destroy: { id: Schema.String },
+  createThread: { payload: NewThread },
+  message: { id: Schema.String, text: Schema.String },
+  update: { id: Schema.String, payload: AgentPatch },
+  interrupt: { id: Schema.String },
+  end: { id: Schema.String },
+  revoke: { id: Schema.String },
+});
+export type Action = typeof Action.Type;
+const perform = (action: Action) =>
+  Action.match(action, {
+    createThread: ({ payload }) => client.threads.create({ payload }).pipe(Effect.map((t) => t.id)),
+    createHost: ({ kind }) => client.hosts.create({ payload: { kind } }).pipe(Effect.map((h) => h.id)),
+    message: ({ id, text }) => client.threads.message({ params: { id }, payload: { text } }).pipe(Effect.as(id)),
+    update: ({ id, payload }) => client.threads.update({ params: { id }, payload }).pipe(Effect.as(id)),
+    end: ({ id }) => client.threads.end({ params: { id } }).pipe(Effect.as(id)),
+    interrupt: ({ id }) => client.threads.interrupt({ params: { id } }).pipe(Effect.as(id)),
+    pause: ({ id }) => client.hosts.pause({ params: { id } }).pipe(Effect.as(id)),
+    destroy: ({ id }) => client.hosts.destroy({ params: { id } }).pipe(Effect.as(id)),
+    revoke: ({ id }) => client.keys.revoke({ params: { id } }).pipe(Effect.as(id)),
+  }).pipe(request);
 export class Call extends Command.Service<Call>()("olo/Call", {
-  args: { method: Schema.String, path: Schema.String, body: json },
+  args: { action: Action },
   success: Schema.String,
   error: Schema.String,
-  invalidates: () => [Workspaces, Sessions, Keys],
+  invalidates: () => [Hosts, Threads, Keys],
 }) {
-  static readonly layer = this.toLayer(({ method, path, body }) =>
-    send(Created, method, path, body).pipe(Effect.map((r) => r.id ?? ""))
-  );
+  static readonly layer = this.toLayer(({ action }) => perform(action));
 }
 
 export const Copy = Command.make("olo/Copy", { args: { text: Schema.String } }, ({ text }) =>
@@ -163,19 +145,12 @@ export const Copy = Command.make("olo/Copy", { args: { text: Schema.String } }, 
   }).pipe(Effect.ignore, Effect.as(Component.noop))
 );
 
-const Page = Schema.Struct({ events: Schema.Array(Event), next: Schema.Number });
-
-const step = (batch: ReadonlyArray<Event>, next: number) =>
-  [batch, next] satisfies readonly [ReadonlyArray<Event>, number];
-
 export const Reload = Command.make("olo/Reload", {}, () =>
   Effect.sync(() => location.reload()).pipe(Effect.as(Component.noop))
 );
 
 export const follow = (id: string) =>
-  Stream.unfold(0, (after) =>
-    send(Page, "GET", `/sessions/${id}/events?after=${after}&wait=25`).pipe(
-      Effect.map((p) => step(p.events, p.next)),
-      Effect.catch(() => Effect.as(Effect.sleep(Duration.seconds(3)), step([], after)))
-    )
+  pages(client.threads, {}, id).pipe(
+    Stream.mapError(failure),
+    Stream.map((page) => page.events)
   );

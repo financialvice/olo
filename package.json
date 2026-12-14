@@ -1,28 +1,54 @@
 {
-  "name": "olo-lint",
+  "name": "olo",
   "private": true,
   "type": "module",
+  "exports": {
+    "./host": "./agent/host.ts",
+    "./codex": "./src/protocol.ts",
+    "./api": "./src/api.ts",
+    "./otel": "./src/otel.ts"
+  },
   "scripts": {
-    "build": "bun build agent/install.ts --target=bun --outdir=agent/dist && bun build agent/agent.ts --target=bun --outfile=agent/dist/agent.txt && bun build --compile --target=browser --minify examples/effect-ui/index.html --outdir examples/effect-ui/dist",
-    "deploy": "bun run build && cf deploy",
+    "build": "bun run typegen && bun docs && bun build agent/install.ts --target=bun --outdir=agent/dist && bun build agent/state.ts --target=bun --minify --outfile=agent/dist/state.txt && bun build agent/agent.ts --target=bun --outfile=agent/dist/agent.txt",
+    "deploy": "bun run build && CLOUDFLARE_API_TOKEN=\"${CLOUDFLARE_API_TOKEN:-$(wrangler auth token --json | jq -r .token)}\" alchemy deploy --stage prod",
     "format": "oxfmt && oxlint --fix",
-    "lint": "oxfmt --check && oxlint --deny-warnings",
-    "typecheck": "bun run build && tsc -p . && tsc -p agent && tsc -p examples"
+    "lint": "bun run typegen && reylo lint src/queries && oxfmt --check && oxlint --deny-warnings",
+    "typecheck": "bun run build && tsc -p . && tsc -p agent && tsc -p docs && tsc -p reylo",
+    "dev": "bun run build && ALCHEMY_WORKERD_PATH=\"$PWD/node_modules/.bin/workerd\" alchemy dev",
+    "preview": "bun docs --serve",
+    "typegen": "reylo migrate deploy && reylo generate typescript src/queries --out reylo/dist/queries.ts && bun ./reylo/ && bun ./agent/generate"
   },
   "dependencies": {
-    "effect": "4.2.0",
-    "jose": "^6.3.0"
+    "@distilled.cloud/daytona": "1.0.0-rc.23",
+    "@distilled.cloud/e2b": "1.0.0-rc.23",
+    "effect": "4.2.1",
+    "jose": "^6.3.0",
+    "reylo": "0.11.1"
   },
   "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
     "@cloudflare/oxlint-config": "0.2.0",
+    "@cloudflare/workers-types": "5.20261210.1",
+    "@effect/platform-bun": "4.2.1",
+    "@effect/platform-node": "4.2.1",
     "@interfere/landmines": "0.4.0",
+    "@opentelemetry/api": "1.10.0",
     "@types/bun": "1.4.5",
-    "cf": "1.0.0-rc.7",
+    "alchemy": "2.0.0-beta.88",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2",
     "ultracite": "8.3.2",
+    "workerd": "1.20261210.1",
     "wrangler": "4.171.0"
+  },
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": true
+    }
   }
 }

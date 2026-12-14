@@ -1,0 +1,1 @@
+The published Markdown here is 100% human-written. Leave the prose, headings, and examples to Cam. If a code change affects a page, flag it for Cam to update. Only insert words Cam explicitly supplies for publication.

@@ -1,0 +1,3 @@
+direct_url: sqlite:./reylo/dev.sqlite
+js:
+  drivers: [durable-object]

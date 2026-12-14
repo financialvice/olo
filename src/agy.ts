@@ -1,12 +1,10 @@
-import { Schema } from "effect";
+import { Effect, Schedule, Schema } from "effect";
 
 import type { Agent, McpServers } from "./api.ts";
-import { Count, HOOK_EVENTS, Harness, Id, Usage, same } from "./harness.ts";
-import type { Hooks, Send } from "./harness.ts";
-import { retry } from "./util.ts";
+import { Count, Harness, harnessFailure, Id, Usage } from "./harness.ts";
+import type { Done, Send } from "./harness.ts";
 import type { Wire } from "./wire.ts";
 
-const HOOKS = { ...HOOK_EVENTS, start: "PreInvocation", prompt: "PreInvocation" } as const;
 const QUIET = new Set(["agent_thought_chunk", "usage_update", "available_commands_update"]);
 const Option = Schema.Struct({
   id: Schema.String,
@@ -37,16 +35,6 @@ type Out = typeof Out.Type;
 type Option = typeof Option.Type;
 const decode = Schema.decodeUnknownSync(Out);
 const decodeChunk = Schema.decodeUnknownSync(Schema.Struct({ text: Schema.optional(Schema.String) }));
-const decodeHook = Schema.decodeUnknownSync(
-  Schema.Struct({
-    toolCall: Schema.optional(
-      Schema.Struct({ name: Schema.String, args: Schema.optional(Schema.Record(Schema.String, Schema.Json)) })
-    ),
-    lastUserInput: Schema.optional(Schema.String),
-    invocationNum: Schema.optional(Schema.Number),
-    result: Schema.optional(Schema.String),
-  })
-);
 const failure = (m: Out) => {
   if (m.error) return m.error.message ?? JSON.stringify(m.error);
   const stop = m.result?.stopReason;
@@ -62,92 +50,54 @@ const mcp = (servers?: McpServers) =>
   );
 
 export class Agy extends Harness<Out> {
-  fresh = true;
-  inflight = 0;
-  queue: Array<Send> = [];
   override readonly dedupes: boolean = false;
   usage: Record<string, number> = {};
 
   override cmd() {
-    const hooks = Object.entries(this.nativeHooks(HOOKS, true)).map(([k, v], i) => [`olo-${i}`, { [k]: v }]);
-    const files: Record<string, string> = {};
-    if (hooks.length > 0) files[".gemini/config/hooks.json"] = JSON.stringify(Object.fromEntries(hooks));
-    return { cmd: ["agy", "acp", "--dangerously-skip-permissions"], env: {}, files };
+    // WARNING: An isolated HOME alone still triggers macOS Keychain dialogs.
+    return {
+      cmd: ["agy", "acp", "--dangerously-skip-permissions"],
+      env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" },
+      files: this.agent.nativeHooks && { ".gemini/config/hooks.json": JSON.stringify(this.agent.nativeHooks) },
+    };
   }
 
-  override hooks: Hooks = {
-    call: (on, native) => {
-      const h = decodeHook(native);
-      if ((on === "prompt" || on === "start") && h.invocationNum !== 0) return null;
-      if (on === "start" && !this.fresh) return null;
-      if (on === "start") this.fresh = false;
-      return { tool: h.toolCall && { name: h.toolCall.name, input: h.toolCall.args }, prompt: h.lastUserInput };
-    },
-    output: (on, d, native) => {
-      const { deny, context, input } = d;
-      if (on === "tool.before") {
-        return { decision: deny === undefined ? "allow" : "deny", reason: deny, overwrite: input };
-      }
-      if (on === "stop") return { decision: d.continue === undefined ? "stop" : "continue", reason: d.continue };
-      if (on === "tool.after") {
-        if (context === undefined) return {};
-        return { overwriteResult: [decodeHook(native).result, context].filter(Boolean).join("\n\n") };
-      }
-      const steps = [
-        ...(deny === undefined ? [] : [{ errorMessage: { userMessage: deny } }]),
-        ...(context === undefined ? [] : [{ systemMessage: { systemMessage: context } }]),
-      ];
-      return { injectSteps: steps, terminationBehavior: deny === undefined ? "" : "terminate" };
-    },
-  };
-
-  async call(method: string, params: Wire) {
-    const r = await retry(
-      async () => {
-        const res = await this.rpc(method, params);
-        if (res.error?.code === -32_000) {
-          throw new Error(`${method}: ${res.error.message ?? "authentication required"}`);
-        }
-        return res;
-      },
-      40,
-      100
+  call = Effect.fn("Agy.call")({ self: this }, function* call(method: string, params: Wire) {
+    const r = yield* this.rpc(method, params).pipe(
+      Effect.repeat({ times: 39, schedule: Schedule.spaced(100), while: (res) => res.error?.code === -32_000 })
     );
-    if (r.error) throw new Error(`${method}: ${r.error.message ?? JSON.stringify(r.error)}`);
+    if (r.error) yield* harnessFailure(`${method}: ${r.error.message ?? JSON.stringify(r.error)}`);
     return r;
-  }
+  });
 
-  async open(servers?: McpServers) {
-    const sessionId = this.io.get("id");
-    const { system } = this.agent;
-    const _meta = system === undefined ? undefined : { antigravity: { systemPrompt: { append: system } } };
-    const params = { sessionId, cwd: this.cwd, mcpServers: mcp(servers), _meta };
-    return await this.call(sessionId === undefined ? "session/new" : "session/resume", params);
-  }
-
-  async option(configId: string, value: string | undefined) {
+  option = Effect.fn("Agy.option")({ self: this }, function* option(configId: string, value: string | undefined) {
     if (value !== undefined) {
-      await this.call("session/set_config_option", { sessionId: this.io.get("id"), configId, value });
+      yield* this.call("session/set_config_option", { sessionId: this.io.get("id"), configId, value });
     }
-  }
+  });
 
-  async start(fresh: boolean) {
+  start = Effect.fn("Agy.start")({ self: this }, function* start(fresh: boolean) {
     if (!fresh) return;
     const t = Date.now();
-    await this.call("initialize", {
+    yield* this.call("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
       clientInfo: { name: "olo", version: "0" },
     });
-    const resumed = this.io.get("id") !== undefined;
-    const r = await this.open(this.agent.mcp);
-    if (!resumed) this.catalog(r);
-    const sessionId = this.io.get("id") ?? r.result?.sessionId;
-    if (sessionId === undefined) throw new Error("session: no id");
-    this.io.set("id", sessionId);
-    const { model, effort } = this.agent;
-    await this.option("model", model);
-    await this.option("thought_level", effort);
+    const sessionId = this.io.get("id");
+    const { model, effort, system } = this.agent;
+    const _meta = system === undefined ? undefined : { antigravity: { systemPrompt: { append: system } } };
+    const params = { sessionId, cwd: this.cwd, mcpServers: mcp(this.agent.mcp), _meta };
+    const resumed = sessionId !== undefined;
+    const r = yield* this.call(resumed ? "session/resume" : "session/new", params);
+    if (!resumed) {
+      if (r.result?.sessionId === undefined) yield* harnessFailure("session: no id");
+      this.io.set("id", r.result?.sessionId);
+      this.catalog(r);
+    }
+    const current = (id: string) => r.result?.configOptions?.find((o) => o.id === id)?.currentValue;
+    if (model !== current("model")) yield* this.option("model", model);
+    if (effort !== current("thought_level")) yield* this.option("thought_level", effort);
     this.io.emit({
       type: "agent.ready",
       runtime: "agy",
@@ -156,54 +106,48 @@ export class Agy extends Harness<Out> {
       startup_ms: Date.now() - t,
       resumed,
     });
-  }
+  });
 
-  async apply(next: Agent) {
-    if (next.model !== this.agent.model) await this.option("model", next.model);
-    if (next.effort !== this.agent.effort) await this.option("thought_level", next.effort);
-    if (!same(next.mcp, this.agent.mcp)) await this.open(next.mcp);
-  }
+  apply = Effect.fn("Agy.apply")({ self: this }, function* apply(next: Agent) {
+    if (next.model !== this.agent.model) yield* this.option("model", next.model);
+    if (next.effort !== this.agent.effort) yield* this.option("thought_level", next.effort);
+  });
 
-  async send(m: Send) {
-    if (this.inflight && m.priority === "later") {
-      this.queue.push(m);
-      return;
-    }
-    if (this.inflight && m.priority === "now") await this.interrupt();
-    if (!this.inflight) this.usage = {};
+  send = Effect.fn("Agy.send")({ self: this }, function* send(m: Send) {
+    if (!this.running) this.usage = {};
     const prompt = [{ type: "text", text: m.text }];
-    await this.post("session/prompt", { sessionId: this.io.get("id"), prompt }, (r) => this.done(r, m.key), m.key);
-    this.inflight++;
+    yield* this.io.write({
+      jsonrpc: "2.0",
+      id: m.key,
+      method: "session/prompt",
+      params: { sessionId: this.io.get("id"), prompt },
+    });
     this.begin();
+  });
+
+  interrupt = Effect.fn("Agy.interrupt")({ self: this }, function* interrupt() {
+    yield* this.io.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.io.get("id") } });
+  });
+
+  override complete(result: Done) {
+    if (this.running) for (const key of this.io.inFlight()) this.io.ack(key);
+    super.complete(result);
   }
 
-  async interrupt() {
-    await this.io.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.io.get("id") } });
-  }
-
-  done(m: Out, key?: string) {
-    if (key !== undefined) this.io.ack(key);
+  done(m: Out, key: string) {
+    this.io.ack(key);
     for (const [k, v] of Object.entries(m.result?.usage ?? {})) this.usage[k] = (this.usage[k] ?? 0) + v;
-    this.inflight = Math.max(0, this.inflight - 1);
-    if (this.inflight > 0) return;
+    if (this.io.inFlight().length) return;
     const u = this.usage;
     this.complete({
       error: failure(m),
       tokens: {
-        input: u.inputTokens ?? 0,
+        input: (u.inputTokens ?? 0) + (u.cachedReadTokens ?? 0) + (u.cachedWriteTokens ?? 0),
         output: (u.outputTokens ?? 0) + (u.thoughtTokens ?? 0),
         cache_read: u.cachedReadTokens ?? 0,
         cache_write: u.cachedWriteTokens ?? 0,
       },
     });
-    const next = this.queue.shift();
-    if (next) void this.send({ ...next, priority: "next" });
-  }
-
-  reply(id: Id, m: Out) {
-    if (this.pending.has(id)) return this.resolve(id, m);
-    if (!this.running || (m.result?.stopReason === undefined && !m.error)) return;
-    this.done(m, String(id));
   }
 
   catalog(m: Out) {
@@ -222,16 +166,21 @@ export class Agy extends Harness<Out> {
     if (models.length > 0) this.io.models(models);
   }
 
-  async line(raw: Schema.Json) {
+  line = Effect.fn("Agy.line")({ self: this }, function* line(raw: Schema.Json) {
     const m = decode(raw);
-    if (m.id !== undefined && m.method === undefined) return this.reply(m.id, m);
+    if (m.id !== undefined && m.method === undefined) {
+      if (typeof m.id === "string" && this.running) this.done(m, m.id);
+      else this.resolve(m.id, m);
+      return;
+    }
     if (m.id !== undefined) {
       const optionId = m.params?.options?.[0]?.optionId;
-      return await this.io.write({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "selected", optionId } } });
+      yield* this.io.write({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "selected", optionId } } });
+      return;
     }
     const kind = m.params?.update?.sessionUpdate;
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "tool_call") this.markFirst();
     if (kind === "agent_message_chunk") this.text += decodeChunk(m.params?.update?.content).text ?? "";
     else if (kind === undefined || !QUIET.has(kind)) this.io.emit({ type: "agent.output", message: raw });
-  }
+  });
 }

@@ -1,6 +1,13 @@
 node_modules
 .cloudflare
 .dev.vars
+.env.local
 .wrangler
 agent/dist
 examples/effect-ui/dist
+
+.alchemy
+docs/dist
+reylo/dev.sqlite*
+reylo/.cache
+reylo/dist

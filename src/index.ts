@@ -1,214 +1,588 @@
-import { Option, Schema } from "effect";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { env, exports as objects } from "cloudflare:workers";
+import {
+  Array,
+  ByteSize,
+  Effect,
+  Layer,
+  Option,
+  Predicate,
+  Redacted,
+  Result,
+  Schedule,
+  Schema,
+  SchemaIssue,
+  Stream,
+} from "effect";
+import {
+  HttpIncomingMessage,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+  Multipart,
+} from "effect/http";
+import { HttpApiBuilder, HttpApiError } from "effect/http-api";
+import { createRemoteJWKSet, errors, jwtVerify } from "jose";
 
-import effectUi from "../examples/effect-ui/dist/index.html";
-import html from "../examples/html/index.html";
-import examples from "../examples/index.html";
-import { AgentPatch, Cred, Exec, Msg, NewKey, NewSession, NewWorkspace, Restart } from "./api.ts";
-import type { Kind } from "./api.ts";
-import type { Indexed } from "./users.ts";
-import { quote, scoped, sha256, write } from "./util.ts";
+import {
+  Api,
+  Auth,
+  Conflict,
+  FeedbackLimit,
+  FeedbackText,
+  Forbidden,
+  Internal,
+  Invalid,
+  Missing,
+  Observe,
+  PlanModels,
+  Principal,
+  RateLimited,
+  Unauthorized,
+  Unavailable,
+  Validate,
+} from "./api.ts";
+import type { Exec } from "./api.ts";
+import { hostSettings, unknownResult } from "./host.ts";
+import { annotate, observe, requestDetails, report } from "./observability.ts";
+import { resource } from "./openai.ts";
+import { publish } from "./storage.ts";
+import type { Attachment } from "./users.ts";
+import { attempt, scoped, sha256, transient } from "./util.ts";
 
+export { OpenAI } from "./openai.ts";
 export { Account } from "./accounts.ts";
-export { Session } from "./session.ts";
+export { Thread } from "./thread.ts";
 export { Key, User } from "./users.ts";
-export { Intercept, Workspace } from "./workspace.ts";
+export { Intercept, Host } from "./host.ts";
 
-const decode = <S extends Schema.Codec<unknown, unknown>>(s: S) =>
-  Schema.decodeUnknownSync(Schema.fromJsonString(s), { onExcessProperty: "error" });
-const body = {
-  cred: decode(Cred),
-  workspace: decode(NewWorkspace),
-  exec: decode(Exec),
-  session: decode(NewSession),
-  message: decode(Msg),
-  patch: decode(AgentPatch),
-  restart: decode(Restart),
-  key: decode(NewKey),
-};
-const TEAM = "https://clad-health.cloudflareaccess.com";
-const AUD = "17e4503d6b719e025e3f01a4befcb5f2c7ce6ad2615ccbe8b956f89951497fc4";
-const certs = createRemoteJWKSet(new URL(`${TEAM}/cdn-cgi/access/certs`));
-const Identity = Schema.decodeUnknownOption(Schema.Struct({ email: Schema.String }));
-const pages = new Map([
-  ["", examples],
-  ["html", html],
-  ["effect-ui", effectUi],
-]);
-const json = (data: Parameters<typeof Response.json>[0], status = 200) => Response.json(data, { status });
-const missing = () => json({ error: "not found" }, 404);
-const CORS = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE",
-  "access-control-allow-headers": "authorization, content-type",
-};
-const install = (origin: string) => `set -e
-: "\${OLO_KEY:?set OLO_KEY}" "\${OLO_WORKSPACE:?set OLO_WORKSPACE}"
-d="$HOME/olo-workspaces/$OLO_WORKSPACE"
+const config = env.ACCESS;
+const certs = config && createRemoteJWKSet(new URL("/cdn-cgi/access/certs", config.issuer));
+const install = (origin: string) => `set -eu
+: "\${OLO_PAIR:?set OLO_PAIR}"
+export OLO_PAIR
+d="$HOME/.olo"
 command -v bun >/dev/null || { curl -fsSL https://bun.sh/install | bash >&2; PATH="$HOME/.bun/bin:$PATH"; }
-mkdir -p "$d" && curl -fsSL -H "authorization: Bearer $OLO_KEY" "${origin}/workspaces/$OLO_WORKSPACE/agent.js" -o "$d/agent.js"
-exec bun "$d/agent.js" "${origin.replace(/^http/u, "ws")}/workspaces/$OLO_WORKSPACE/connect" "$OLO_KEY" "$d"
+umask 077
+mkdir -p "$d"
+while true; do
+curl -fsSL -H "authorization: Bearer $OLO_PAIR" "${origin}/agent.js" -o "$d/agent.js"
+bun "$d/agent.js" "${origin.replace(/^http/u, "ws")}/connect" "$d" && exit 0 || { [ "$?" = 75 ] || exit 1; }
+done
 `;
 
-const createWorkspace = async (ctx: ExecutionContext, user: string, from?: string, kind: Kind = "container") => {
-  const id = crypto.randomUUID();
-  const snapshot =
-    from === undefined ? undefined : await ctx.exports.Workspace.getByName(scoped(user, from)).snapshot();
-  await ctx.exports.User.getByName(user).index("workspace", id);
-  return await ctx.exports.Workspace.getByName(scoped(user, id)).init(id, scoped(user, id), kind, snapshot);
-};
-
-const listing = async (ctx: ExecutionContext, user: string, kind: Indexed) => {
-  const items = await ctx.exports.User.getByName(user).indexed(kind);
-  const info = async ({ id, created }: { id: string; created: number }) => {
-    const name = scoped(user, id);
-    const i =
-      kind === "workspace"
-        ? await ctx.exports.Workspace.getByName(name).info()
-        : await ctx.exports.Session.getByName(name).info();
-    return { ...i, created };
-  };
-  const all = await Promise.allSettled(items.map(info));
-  return json(all.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])));
-};
-
-const workspaces = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
-  const [, id, sub = "", ...rest] = url.pathname.split("/").filter(Boolean);
-  if (id === undefined && req.method === "GET") return await listing(ctx, user, "workspace");
-  if (id === undefined) {
-    const b = body.workspace(await req.text());
-    const w = await createWorkspace(ctx, user, b.from, b.kind);
-    const connect =
-      w.kind === "remote" ? `curl -fsSL ${url.origin}/connect | OLO_KEY=$OLO_KEY OLO_WORKSPACE=${w.id} sh` : null;
-    return json({ ...w, connect }, 201);
+const invalid = (error: string) => Invalid.make({ error });
+const unauthorized = Unauthorized.make({ error: "unauthorized" });
+const internal = (cause: unknown) => {
+  report("operation.failed", cause);
+  if (Predicate.isObject(cause) && cause.overloaded === true) {
+    return Unavailable.make({ error: "Olo is overloaded. Reduce concurrency before retrying." });
   }
-  const w = ctx.exports.Workspace.getByName(scoped(user, id));
-  if (sub === "connect" || sub === "agent.js") return await w.fetch(req);
-  if (!sub && req.method === "DELETE") {
-    await ctx.exports.User.getByName(user).index("workspace", id, false);
-    return json(await w.destroy());
+  return Internal.make({ error: "Operation failed" });
+};
+const problem = Schema.decodeUnknownOption(Schema.Union([Invalid, Missing, Conflict]));
+const failure = (cause: unknown) => Option.getOrElse(problem(cause), () => internal(cause));
+const rpc = <A>(run: () => PromiseLike<A>) => Effect.tryPromise({ try: run, catch: failure });
+const backoff = Schedule.exponential(200).pipe(
+  Schedule.while(({ input, attempt: retry }) => retry <= 2 && transient(input)),
+  Schedule.tap(({ attempt: retry }) => Effect.sync(() => annotate({ retry })))
+);
+const retryRpc = <A>(run: () => PromiseLike<A>) => attempt(run).pipe(Effect.retry(backoff), Effect.mapError(failure));
+const joseError = Schema.is(Schema.instanceOf(errors.JOSEError));
+const keyErrors = new Set([
+  errors.JOSEError.code,
+  errors.JWKSInvalid.code,
+  errors.JWKInvalid.code,
+  errors.JWKSTimeout.code,
+]);
+const access: (typeof Auth.Service)["access"] = Effect.fn("Auth.access")(function* access(app, { credential }) {
+  const token = Redacted.value(credential);
+  if (!certs || !token || (yield* HttpServerRequest.HttpServerRequest).headers.authorization !== undefined) {
+    return yield* unauthorized;
   }
-  if (!sub) return json(await w.info());
-  if (sub === "pause") return json(await w.pause());
-  if (sub === "exec") {
-    const { cmd, id: run } = body.exec(await req.text());
-    return json(await w.run(cmd, undefined, run));
+  const verified = yield* Effect.result(attempt(async () => await jwtVerify(token, certs, config)));
+  if (Result.isFailure(verified)) {
+    const cause = verified.failure;
+    if (joseError(cause) && !keyErrors.has(cause.code)) return yield* unauthorized;
+    report("access.unavailable", cause);
+    return HttpServerResponse.jsonUnsafe(Unavailable.make({ error: "Cloudflare Access verification unavailable" }), {
+      status: 503,
+    });
   }
-  if (sub !== "files") return missing();
-  const path = rest.join("/");
-  if (req.method === "PUT") return json(await w.run(write(path), await req.text()));
-  const r = await w.run(`cat ${quote(path)}`);
-  return r.code ? json({ error: r.out }, 404) : new Response(r.out);
-};
-
-const createSession = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
-  const b = body.session(await req.text());
-  const sid = crypto.randomUUID();
-  const acct = await ctx.exports.Account.getByName(scoped(user, b.account)).info();
-  if (acct.harness !== null && acct.harness !== b.agent.harness) {
-    return json({ error: `account ${b.account} is for ${acct.harness}` }, 400);
+  const { payload } = verified.success;
+  if (typeof payload.email !== "string") return yield* unauthorized;
+  return yield* Effect.provideService(app, Principal, payload.email.toLowerCase());
+});
+const bearer: (typeof Auth.Service)["bearer"] = Effect.fn("Auth.bearer")(function* bearer(app, { credential }) {
+  const key = Redacted.value(credential);
+  if (!key) return yield* unauthorized;
+  const hash = yield* Effect.promise(async () => await sha256(key));
+  const user =
+    env.DEV_KEY_HASH === hash
+      ? "local"
+      : yield* attempt(async () => await objects.Key.getByName(hash).user()).pipe(
+          Effect.retry(backoff),
+          Effect.mapError(internal)
+        );
+  if (user === null) return yield* unauthorized;
+  return yield* Effect.provideService(app, Principal, user);
+});
+const ObserveLive = Layer.succeed(Observe, (app, { group, endpoint }) =>
+  Effect.gen(function* observed() {
+    const { id } = yield* HttpRouter.params;
+    requestDetails(group.identifier, endpoint.identifier, endpoint.path, id);
+    return yield* Effect.tapError(app, (error) =>
+      Effect.sync(() => {
+        if (Predicate.hasProperty(error, "_tag") && typeof error._tag === "string") {
+          annotate({ error_type: error._tag });
+        }
+      })
+    );
+  })
+);
+const AuthLive = Layer.succeed(Auth, { bearer, access, cookie: access });
+const explain = SchemaIssue.makeFormatterStandardSchemaV1();
+const validationError = ({ kind, cause }: HttpApiError.HttpApiSchemaError) => {
+  const [issue] = explain(cause.issue).issues;
+  const path = [kind.toLowerCase(), ...(issue?.path?.map((s) => String(typeof s === "object" ? s.key : s)) ?? [])].join(
+    "."
+  );
+  const reason = `${path}: ${issue?.message ?? "Invalid value"}`;
+  if (kind === "Body" || kind === "ResponseHeaders") {
+    annotate({ validation: reason });
+    return internal(cause);
   }
-  const created = b.workspace === undefined ? await createWorkspace(ctx, user) : undefined;
-  const workspace = b.workspace ?? created?.id ?? "";
-  const s = ctx.exports.Session.getByName(scoped(user, sid));
-  await ctx.exports.User.getByName(user).index("session", sid);
-  return json(await s.create(sid, { ...b, workspace, origin: url.origin, user }), 201);
+  return invalid(reason);
 };
+const ValidateLive = Layer.succeed(Validate, (app, { endpoint }) =>
+  Effect.gen(function* validate() {
+    if (!endpoint.query && Object.keys(yield* HttpServerRequest.ParsedSearchParams).length) {
+      return yield* invalid("This endpoint does not take query parameters.");
+    }
+    return yield* Effect.mapError(app, (e) => (HttpApiError.HttpApiSchemaError.is(e) ? validationError(e) : e));
+  })
+);
+const origin = HttpServerRequest.HttpServerRequest.pipe(Effect.map((r) => new URL(r.originalUrl).origin));
+const system = HttpApiBuilder.group(Api, "system", (h) =>
+  h.handleAll({
+    health: () => Effect.succeed({ service: "olo" as const }),
+    install: () => origin.pipe(Effect.map(install)),
+  })
+);
 
-const sessions = async (req: Request, ctx: ExecutionContext, user: string, url: URL) => {
-  const [, id, sub = ""] = url.pathname.split("/").filter(Boolean);
-  if (id === undefined && req.method === "GET") return await listing(ctx, user, "session");
-  if (id === undefined) return await createSession(req, ctx, user, url);
-  const s = ctx.exports.Session.getByName(scoped(user, id));
-  const q = url.searchParams;
-  const route = `${req.method} ${sub}`;
-  if (route === "GET ") return json(await s.info());
-  if (route === "PATCH ") return json(await s.update(body.patch(await req.text())));
-  if (route === "DELETE ") {
-    await ctx.exports.User.getByName(user).index("session", id, false);
-    return json(await s.end());
+const tenant = Principal.pipe(
+  Effect.map((user) => ({
+    user,
+    get index() {
+      return objects.User.getByName(user);
+    },
+    account: (id: string) => objects.Account.getByName(scoped(user, id)),
+    openai: (app: string) => objects.OpenAI.getByName(scoped(user, app)),
+    host: (id: string) => objects.Host.getByName(scoped(user, id)),
+    thread: (id: string) => objects.Thread.getByName(scoped(user, id)),
+  }))
+);
+type Tenant = Effect.Success<typeof tenant>;
+const call = <A>(f: (t: Tenant) => PromiseLike<A>) => tenant.pipe(Effect.flatMap((t) => rpc(() => f(t))));
+const repeatable = <A>(f: (t: Tenant) => PromiseLike<A>) => tenant.pipe(Effect.flatMap((t) => retryRpc(() => f(t))));
+const inference = Effect.fn("OpenAI.inference")(function* inference(app: string, body?: string) {
+  const grant = yield* call(async (t) => await t.openai(app).access());
+  if ("error" in grant) return yield* grant.temporary ? Unavailable.make(grant) : Conflict.make(grant);
+  const response = yield* Effect.tryPromise({
+    try: async (signal) =>
+      await fetch(resource + (body === undefined ? "/models" : "/responses"), {
+        method: body === undefined ? "GET" : "POST",
+        body,
+        signal,
+        redirect: "manual",
+        headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
+      }),
+    catch: () => Unavailable.make({ error: "OpenAI unavailable. Try again." }),
+  });
+  const headers = new Headers({ "cache-control": "no-store" });
+  for (const key of ["content-type", "retry-after", "x-request-id"]) {
+    const value = response.headers.get(key);
+    if (value !== null) headers.set(key, value);
   }
-  if (route === "GET events") {
-    const wait = Math.min(Number(q.get("wait") ?? 0), 55) * 1000;
-    return json(await s.events(Number(q.get("after") ?? 0), q.get("types")?.split(",") ?? [], wait));
+  if (body === undefined && response.ok) {
+    const plan = yield* attempt(async () => await response.json()).pipe(Effect.mapError(internal));
+    if (!Schema.is(PlanModels)(plan)) return yield* Unavailable.make({ error: "Invalid OpenAI model list" });
+    const data = plan.models
+      .filter((m) => m.visibility === "list")
+      .map(({ slug: id }) => ({ id, object: "model", owned_by: "openai", created: 0 }));
+    return HttpServerResponse.jsonUnsafe({ ...plan, object: "list", data }, { headers });
   }
-  if (route === "POST messages") return json(await s.message(body.message(await req.text())), 202);
-  if (route === "POST interrupt") return json(await s.interrupt());
-  if (route === "POST close") return json(await s.close());
-  if (route === "POST restart") return json(await s.restart(body.restart((await req.text()) || "{}").account));
-  return missing();
-};
+  return HttpServerResponse.raw(new Response(response.body, { status: response.status, headers }));
+});
+const openai = HttpApiBuilder.group(Api, "openai", (h) =>
+  h.handleAll({
+    start: ({ params, payload }) => call(async (t) => await t.openai(params.app).start(payload.port)),
+    finish: ({ params, payload }) =>
+      Effect.gen(function* finish() {
+        const result = yield* call(async (t) => await t.openai(params.app).finish(payload));
+        if ("error" in result) {
+          return yield* result.temporary ? Unavailable.make(result) : invalid(result.error);
+        }
+        return result;
+      }),
+    models: ({ params }) => inference(params.app),
+    responses: ({ params, payload }) => {
+      const input = typeof payload.input === "string" ? [{ role: "user", content: payload.input }] : payload.input;
+      return inference(params.app, JSON.stringify({ ...payload, input, stream: true, store: false }));
+    },
+  })
+);
+const keys = HttpApiBuilder.group(Api, "keys", (h) =>
+  h.handleAll({
+    list: () => repeatable(async ({ index }) => await index.list()),
+    mint: ({ payload }) => call(async ({ user, index }) => await index.mint(user, payload?.name)),
+    revoke: ({ params }) => call(async ({ index }) => await index.revoke(params.id)),
+  })
+);
 
-const keys = async (req: Request, ctx: ExecutionContext, user: string, id?: string) => {
-  const u = ctx.exports.User.getByName(user);
-  if (req.method === "POST") return json(await u.mint(user, body.key((await req.text()) || "{}").name), 201);
-  if (req.method === "DELETE" && id !== undefined) return json(await u.revoke(id));
-  return json(await u.list());
-};
+const FeedbackLimitLive = Layer.succeed(FeedbackLimit, (app) =>
+  Effect.gen(function* limit() {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const key = request.headers["cf-connecting-ip"] ?? "local";
+    const { success } = yield* Effect.tryPromise({
+      try: async () => await env.FEEDBACK_LIMIT.limit({ key }),
+      catch: internal,
+    });
+    if (!success) return yield* RateLimited.make({ error: "Try again in a minute." });
+    return yield* Effect.provideService(app, HttpIncomingMessage.MaxBodySize, ByteSize.kibibytes(32));
+  })
+);
+const inbox = () => objects.User.getByName("feedback");
+const readInbox = Effect.fnUntraced(function* readInbox<A>(read: (index: ReturnType<typeof inbox>) => PromiseLike<A>) {
+  if ((yield* Principal) !== env.FEEDBACK_OWNER) return yield* Forbidden.make({ error: "Owner access required" });
+  return yield* retryRpc(() => read(inbox()));
+});
+const multipart = Effect.fnUntraced(function* multipart(
+  parts: Stream.Stream<Multipart.Part, Multipart.MultipartError>
+) {
+  const files: Array<Attachment> = [];
+  let text: string | undefined;
+  yield* Stream.runForEach(
+    parts,
+    Effect.fnUntraced(function* readPart(part) {
+      if (part._tag === "Field" && part.key === "text" && text === undefined) {
+        text = part.value;
+      } else if (part._tag === "File" && part.key === "files") {
+        if (files.length >= 8) yield* Effect.fail("TooLarge" as const);
+        files.push({
+          name: part.name.slice(0, 255),
+          type: part.contentType.slice(0, 128),
+          data: yield* part.contentEffect,
+        });
+      } else yield* invalid("Expected text and optional files");
+    })
+  ).pipe(
+    Effect.mapError((error) => {
+      if (!Multipart.isMultipartError(error)) return error;
+      if (error.reason._tag === "Parse") return Invalid.make({ error: "Invalid multipart data" });
+      if (error.reason._tag === "InternalError") return internal(error);
+      return "TooLarge" as const;
+    })
+  );
+  if (!Schema.is(FeedbackText)(text)) return yield* invalid("Invalid payload at text");
+  return { text, files };
+});
+const feedback = HttpApiBuilder.group(Api, "feedback", (h) =>
+  h.handleAll({
+    submit: ({ payload }) =>
+      Effect.gen(function* submit() {
+        const { text, files } = Stream.isStream(payload) ? yield* multipart(payload) : { ...payload, files: [] };
+        const result = yield* Effect.tryPromise({
+          try: async () => await inbox().submitFeedback(text, files),
+          catch: internal,
+        });
+        if (!result) return yield* RateLimited.make({ error: "Inbox full. Try again tomorrow." });
+        annotate({ feedback: result.id, files: files.length, bytes: files.reduce((n, f) => n + f.data.length, 0) });
+        return result;
+      }),
+    list: ({ query }) => readInbox(async (index) => await index.feedback(query.before)),
+    download: ({ params }) =>
+      Effect.gen(function* download() {
+        const data = yield* readInbox(async (index) => await index.attachment(params.id));
+        if (!data) return yield* Missing.make({ error: "Attachment not found" });
+        return HttpServerResponse.uint8Array(data, {
+          headers: {
+            "content-disposition": "attachment",
+            "x-content-type-options": "nosniff",
+            "cache-control": "private, no-store",
+          },
+        });
+      }),
+  })
+);
 
-const accounts = async (req: Request, ctx: ExecutionContext, user: string, id?: string) => {
-  const u = ctx.exports.User.getByName(user);
-  const info = async (name: string) => ({ name, ...(await ctx.exports.Account.getByName(scoped(user, name)).info()) });
-  if (id === undefined) {
-    const names = await u.accounts();
-    return json(await Promise.all(names.map(info)));
+const info = (t: Tenant, name: string) =>
+  retryRpc(async () => await t.account(name).info()).pipe(Effect.map((a) => ({ name, ...a })));
+const accounts = HttpApiBuilder.group(Api, "accounts", (h) =>
+  h.handleAll({
+    list: () =>
+      Effect.gen(function* list() {
+        const t = yield* tenant;
+        const names = yield* retryRpc(async () => await t.index.accounts());
+        return yield* Effect.forEach(names, (name) => info(t, name), { concurrency: 8 });
+      }),
+    get: ({ params }) => tenant.pipe(Effect.flatMap((t) => info(t, params.name))),
+    check: ({ params: { name } }) => call(async (t) => await t.account(name).check(t.user, name)),
+    put: ({ params: { name }, payload: a, query }) =>
+      Effect.gen(function* put() {
+        const t = yield* tenant;
+        const id = crypto.randomUUID();
+        const check =
+          query.verify && !("auth_mode" in a)
+            ? yield* rpc(async () => await t.account(id).check(t.user, id, a))
+            : undefined;
+        if (check?.status === "unavailable") {
+          return yield* Unavailable.make({ error: "Sign-in check unavailable. Try again." });
+        }
+        if (check && check.status !== "valid") return yield* invalid(`Credentials ${check.status}`);
+        const result = yield* rpc(async () =>
+          "auth_mode" in a
+            ? await t.account(name).login(a, t.user, name)
+            : await t.account(name).put(a, t.user, name, undefined, check?.models)
+        );
+        if ("error" in result) {
+          return yield* result.reauth ? invalid(result.error) : Unavailable.make({ error: result.error });
+        }
+        yield* rpc(async () => await t.index.accounts(name));
+        return { name, ...result };
+      }),
+  })
+);
+
+const listHosts = Effect.fn("Host.list")(function* listHosts() {
+  const t = yield* tenant;
+  const rows = yield* retryRpc(async () => await t.index.hosts());
+  return yield* Effect.forEach(
+    rows,
+    ({ id, created, saved }) => {
+      if (saved) return Effect.succeedSome({ ...saved, created, version: env.VERSION.id });
+      return retryRpc(async () => await t.host(id).info()).pipe(
+        Effect.map((item) => ({ ...item, created })),
+        Effect.asSome,
+        Effect.catchTag("Missing", () => Effect.succeedNone)
+      );
+    },
+    { concurrency: 8 }
+  ).pipe(Effect.map(Array.getSomes));
+});
+
+const acknowledge = Effect.as({ ok: true });
+const environments = HttpApiBuilder.group(Api, "environments", (h) =>
+  h.handleAll({
+    list: () => repeatable(async (t) => await t.index.environments()),
+    put: ({ params, payload }) => call(async (t) => await t.index.setEnvironment(params.name, payload)),
+    remove: ({ params }) => call(async (t) => await t.index.setEnvironment(params.name, null)).pipe(acknowledge),
+    connect: ({ params, payload }) =>
+      call(async (t) => await t.index.provider(params.provider, payload.apiKey)).pipe(acknowledge),
+    disconnect: ({ params }) => call(async (t) => await t.index.provider(params.provider, null)).pipe(acknowledge),
+  })
+);
+const files = HttpApiBuilder.group(Api, "files", (h) =>
+  h.handleAll({
+    list: ({ query }) => repeatable(async (t) => await t.index.listFiles(query.path)),
+    read: ({ params }) =>
+      repeatable(async (t) => {
+        const file = await t.index.file(params.path);
+        if (file?.blob === undefined) throw new Missing({ error: "file not found" });
+        if (file.bytes === 0) return new Uint8Array();
+        const range = { offset: file.offset ?? 0, length: file.bytes };
+        const object = await env.FILES.get(file.blob, { range });
+        return object?.body;
+      }).pipe(
+        Effect.repeat({ while: Predicate.isUndefined, times: 3 }),
+        Effect.flatMap((body) => {
+          if (body === undefined) return Effect.fail(internal(new Error("Missing file data")));
+          const headers = { "content-type": "application/octet-stream", "cache-control": "no-store" };
+          return Effect.succeed(HttpServerResponse.raw(new Response(body, { headers })));
+        })
+      ),
+    write: ({ params: { path }, payload }) =>
+      call(async (t) => {
+        const blob = crypto.randomUUID();
+        const bytes = typeof payload === "string" ? new TextEncoder().encode(payload) : new Uint8Array(payload);
+        const hash = await sha256(bytes);
+        await env.FILES.put(blob, bytes);
+        await publish(
+          t.index,
+          [[path, blob]],
+          async () => await t.index.file(path, { path, bytes: bytes.length, mode: 420, blob, hash })
+        );
+        return { ok: true };
+      }),
+    remove: ({ params, query }) => call(async (t) => await t.index.remove(params.path, query.recursive === "true")),
+  })
+);
+const createThread = HttpApiBuilder.handler(Api, "threads", "create", ({ payload: b }) =>
+  Effect.gen(function* run() {
+    const t = yield* tenant;
+    const url = yield* origin;
+    const id = b.id ?? crypto.randomUUID();
+    annotate({ thread: id, harness: b.agent.harness });
+    if (b.agent.dynamicTools && b.agent.harness !== "codex") return yield* invalid("Dynamic tools require Codex.");
+    const account = b.account ?? b.agent.harness;
+    if (b.host !== undefined && [b.environment, b.path, b.idleTimeout].some((v) => v !== undefined)) {
+      return yield* invalid("An existing host owns its environment, path and idle timeout.");
+    }
+    const managed = b.host === undefined ? { id: crypto.randomUUID(), origin: url } : undefined;
+    if (managed) yield* Effect.forkChild(Effect.tryPromise(async () => await t.host(managed.id).prewarm()));
+    const result = yield* retryRpc(
+      async () => await t.thread(id).create({ ...b, account, id }, t.user, "thread", managed)
+    );
+    annotate({ host: result.host });
+    return result;
+  })
+);
+
+const command = Effect.fn("Host.command")(function* command(
+  kind: "host" | "thread",
+  id: string,
+  { id: key, ...cmd }: Exec
+) {
+  const t = yield* tenant;
+  const thread = kind === "thread" ? yield* retryRpc(async () => await t.thread(id).info()) : undefined;
+  if (thread?.status === "ended") return yield* Conflict.make({ error: "thread ended" });
+  const host = thread?.host ?? id;
+  const commandId = key === undefined ? undefined : scoped(kind, scoped(id, key));
+  const run = attempt(async () => await t.host(host).run({ ...cmd, id: commandId }, thread?.cwd));
+  annotate({ host });
+  const result = yield* (key === undefined ? run : Effect.retry(run, backoff)).pipe(
+    Effect.mapError((cause) => (transient(cause) ? unknownResult : failure(cause)))
+  );
+  annotate({ exit_code: result.code });
+  return result;
+});
+const upgrade = (request: HttpServerRequest.HttpServerRequest) => {
+  if (
+    request.headers.origin !== undefined &&
+    request.headers.authorization === undefined &&
+    request.headers.origin !== new URL(request.originalUrl).origin
+  ) {
+    return unauthorized;
   }
-  if (req.method !== "PUT") return json(await info(id));
-  await u.accounts(id);
-  return json(await ctx.exports.Account.getByName(scoped(user, id)).put(body.cred(await req.text()), user, id));
-};
-
-const signedIn = async (req: Request) => {
-  const cookie = /(?:^|;\s*)CF_Authorization=(?<jwt>[^;]+)/u.exec(req.headers.get("cookie") ?? "")?.groups?.jwt;
-  const token = req.headers.get("cf-access-token") ?? cookie;
-  if (token === undefined) return null;
-  const { payload } = await jwtVerify(token, certs, { issuer: TEAM, audience: AUD }).catch(() => ({ payload: null }));
-  return Option.getOrNull(Option.map(Identity(payload), (p) => p.email.toLowerCase()));
-};
-
-const authenticate = async (req: Request, ctx: ExecutionContext) => {
-  const key = req.headers.get("authorization")?.replace(/^Bearer /u, "") ?? "";
-  return key ? await ctx.exports.Key.getByName(await sha256(key)).user() : await signedIn(req);
-};
-
-const route = async (req: Request, ctx: ExecutionContext) => {
-  const url = new URL(req.url);
-  const [root, id] = url.pathname.split("/").filter(Boolean);
-  if (root === undefined) return Response.redirect(`${url.origin}/examples`, 302);
-  const page = root === "examples" ? pages.get(id ?? "") : undefined;
-  if (page !== undefined) return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
-  if (root === "connect") return new Response(install(url.origin), { headers: { "content-type": "text/x-sh" } });
-  if (root === "hooks" && id !== undefined && req.method === "POST") {
-    const q = url.searchParams;
-    const out = await ctx.exports.Session.getByName(id).hook(Number(q.get("h")), q.get("t") ?? "", await req.text());
-    return new Response(out, { headers: { "content-type": "application/json" } });
+  if (request.headers.upgrade?.toLowerCase() !== "websocket") {
+    return invalid("Expected a WebSocket upgrade");
   }
-  const user = await authenticate(req, ctx);
-  if (user === null) return json({ error: "unauthorized" }, 401);
-  if (root === "keys") return await keys(req, ctx, user, id);
-  if (root === "accounts") return await accounts(req, ctx, user, id);
-  if (root === "workspaces") return await workspaces(req, ctx, user, url);
-  if (root === "sessions") return await sessions(req, ctx, user, url);
-  return missing();
+  return Effect.void;
 };
+const hosts = HttpApiBuilder.group(Api, "hosts", (h) =>
+  h.handleAll({
+    cli: ({ params: { harness }, query, request }) =>
+      Effect.gen(function* cli() {
+        yield* upgrade(request);
+        const t = yield* tenant;
+        const account = query.account ?? harness;
+        yield* retryRpc(async () => await t.account(account).requireHarness(account, harness));
+        const id = query.host ?? crypto.randomUUID();
+        annotate({ host: id, harness });
+        const params = new URLSearchParams({ user: t.user, account, harness });
+        if (query.host === undefined) {
+          yield* retryRpc(async () => await t.host(id).init(id, scoped(t.user, id), "container"));
+          params.set("temporary", "true");
+        }
+        return HttpServerResponse.raw(
+          yield* rpc(
+            async () => await t.host(id).fetch(`https://olo/cli?${params}`, { headers: { upgrade: "websocket" } })
+          )
+        );
+      }),
+    list: listHosts,
+    create: ({ payload }) =>
+      Effect.gen(function* create() {
+        const t = yield* tenant;
+        const { from, kind = "container", environment, path } = payload;
+        if (kind === "remote" && [from, path, environment, payload.idleTimeout].some((v) => v !== undefined)) {
+          return yield* invalid("Remote hosts manage their own environment.");
+        }
+        if (from !== undefined && (environment !== undefined || path !== undefined)) {
+          return yield* invalid("A fork inherits its environment and copies /work to a new scratch path.");
+        }
+        const id = crypto.randomUUID();
+        const url = yield* origin;
+        annotate({ host: id, kind });
+        const options =
+          kind === "remote" ? undefined : yield* rpc(async () => await hostSettings(objects, t.user, url, id, payload));
+        const machine = yield* retryRpc(async () => await t.host(id).init(id, scoped(t.user, id), kind, options));
+        yield* retryRpc(async () => await t.index.index(machine));
+        return { id, kind, from: payload.from ?? null };
+      }),
+    get: ({ params }) => repeatable(async (t) => await t.host(params.id).info()),
+    update: ({ params, payload }) =>
+      Effect.gen(function* update() {
+        const t = yield* tenant;
+        const { environment, idleTimeout } = payload;
+        if (environment === undefined && idleTimeout === undefined) {
+          return yield* invalid("Provide environment or idleTimeout");
+        }
+        const settings =
+          environment === undefined
+            ? undefined
+            : yield* retryRpc(async () => await t.index.resolveEnvironment(environment));
+        return yield* rpc(async () => await t.host(params.id).update(idleTimeout, settings));
+      }),
+    pair: ({ params }) => call(async (t) => await t.host(params.id).pair()),
+    pause: ({ params }) => call(async (t) => await t.host(params.id).pause()),
+    destroy: ({ params }) =>
+      repeatable(async (t) => {
+        const result = await t.host(params.id).destroy();
+        await t.index.removeHost(params.id);
+        return result;
+      }),
+    exec: ({ params, payload }) => command("host", params.id, payload),
+  })
+);
+const threads = HttpApiBuilder.group(Api, "threads", (h) =>
+  h.handleAll({
+    list: ({ query }) => repeatable(async (t) => await t.index.threads(query)),
+    activity: ({ query }) => repeatable(async (t) => await t.index.activity(query)),
+    create: createThread,
+    get: ({ params }) => repeatable(async (t) => await t.thread(params.id).info()),
+    update: ({ params, payload }) => call(async (t) => await t.thread(params.id).update(payload)),
+    codex: ({ params, request }) =>
+      Effect.gen(function* connect() {
+        yield* upgrade(request);
+        const res = yield* call(
+          async (t) => await t.thread(params.id).fetch("https://olo/codex", { headers: { upgrade: "websocket" } })
+        );
+        return HttpServerResponse.raw(res);
+      }),
+    events: ({ params, query }) => repeatable(async (t) => await t.thread(params.id).events(query)),
+    message: ({ params, payload }) => {
+      const message = { ...payload, id: payload.id ?? crypto.randomUUID() };
+      return repeatable(async (t) => await t.thread(params.id).message(message));
+    },
+    interrupt: ({ params }) => call(async (t) => await t.thread(params.id).interrupt()),
+    close: ({ params }) => call(async (t) => await t.thread(params.id).close()),
+    restart: ({ params, payload }) => call(async (t) => await t.thread(params.id).restart(payload?.account)),
+    end: ({ params }) => repeatable(async (t) => await t.thread(params.id).end()),
+    exec: ({ params, payload }) => command("thread", params.id, payload),
+  })
+);
 
-const handle = async (req: Request, ctx: ExecutionContext) => {
-  try {
-    return await route(req, ctx);
-  } catch (error) {
-    const message = String(error);
-    if (Schema.isSchemaError(error)) return json({ error: message }, 400);
-    return json({ error: message }, message.includes("not found") ? 404 : 500);
-  }
-};
+const routes = HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
+  Layer.provide([system, keys, accounts, openai, hosts, threads, feedback, environments, files]),
+  Layer.provide([ObserveLive, AuthLive, ValidateLive, FeedbackLimitLive, HttpServer.layerServices]),
+  Layer.merge(
+    HttpRouter.cors({
+      exposedHeaders: ["x-request-id", "x-olo-request-id", "retry-after"],
+      allowedHeaders: ["authorization", "content-type", "cf-access-token"],
+    })
+  )
+);
+const { handler } = HttpRouter.toWebHandler(routes, { disableLogger: true, routerConfig: { maxParamLength: 4096 } });
 
 export default {
-  async fetch(req: Request, _env: Env, ctx: ExecutionContext) {
-    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-    const r = await handle(req, ctx);
-    if (r.webSocket) return r;
-    const out = new Response(r.body, r);
-    for (const [k, v] of Object.entries(CORS)) out.headers.set(k, v);
-    return out;
-  },
+  fetch: observe(async (req) => {
+    const url = new URL(req.url);
+    if (url.pathname === "/agent.js" || url.pathname === "/connect") {
+      const hex = /^Bearer (?<id>[a-f0-9]{64})\./u.exec(req.headers.get("authorization") ?? "")?.groups?.id;
+      if (hex === undefined) return Response.json({ error: "invalid pairing" }, { status: 401 });
+      return await objects.Host.get(objects.Host.idFromString(hex)).fetch(req);
+    }
+    return await handler(req);
+  }),
 };

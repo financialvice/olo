@@ -1,0 +1,16 @@
+# On a conflict, keep main's and run reylo migrate dev
+version: 1
+schema: ce2c02ad
+migrations:
+  - name: init.sql
+    checksum: 4164e3f0
+  - name: 20261214035949_message_index.sql
+    checksum: e2d77436
+  - name: 20261214083700_thread_activity.sql
+    checksum: '59856252'
+  - name: 20261214103554_activity_search.sql
+    checksum: fc16ae44
+  - name: 20261214114333_thread_lookups.sql
+    checksum: ecb9ac50
+  - name: 20261214121936_compact_search.sql
+    checksum: 93c991ed

@@ -1,30 +1,23 @@
-import { Schema } from "effect";
+import { Data, Deferred, Effect, Schema } from "effect";
 
-import type { Agent, Decision, Event, HookCall, HookOn, McpServer, McpServers, Model, Msg, Tokens } from "./api.ts";
+import type { Agent, Event, McpServer, McpServers, Model, Msg, Tokens } from "./api.ts";
 import type { Wire } from "./wire.ts";
 
+export class HarnessError extends Data.TaggedError("HarnessError")<{ message: string }> {}
+export const harnessFailure = (message: string) => new HarnessError({ message });
+type Operation = Effect.Effect<void, HarnessError>;
+
 export interface Io {
-  write: (m: Wire) => Promise<void>;
+  write: (m: Wire) => Operation;
   emit: (e: Event) => void;
   get: (key: string) => string | undefined;
   set: (key: string, value?: string) => void;
-  hookCommand: (index: number) => string;
   models: (models: Array<Model>) => void;
-  ack: (key?: string | null) => void;
+  inFlight: () => ReadonlyArray<string>;
+  ack: (key?: string | null, error?: string, native?: { id: string; text: string }) => void;
 }
 
-export type Send = Msg & { readonly key: string };
-
-export interface Hooks {
-  call: (on: HookOn, native: Schema.Json) => HookCall | null;
-  output: (on: HookOn, d: Decision, native: Schema.Json) => Wire;
-}
-
-export interface Launch {
-  home: string;
-  port: number;
-  hash: string;
-}
+export type Send = Pick<Msg, "text"> & { readonly key: string };
 
 export interface Spec {
   cmd: Array<string>;
@@ -51,63 +44,17 @@ export const McpStatus = Schema.Struct({
   error: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type McpStatus = typeof McpStatus.Type;
-export const same = (a?: McpServers, b?: McpServers) => JSON.stringify(a) === JSON.stringify(b);
 export const mapMcp = <T>(servers: McpServers | undefined, fn: (s: McpServer) => T) =>
   Object.fromEntries(Object.entries(servers ?? {}).map(([name, server]) => [name, fn(server)]));
-const TOOL_HOOKS = new Set<HookOn>(["tool.before", "tool.after"]);
-
-export const HOOK_EVENTS = {
-  start: "SessionStart",
-  prompt: "UserPromptSubmit",
-  "tool.before": "PreToolUse",
-  "tool.after": "PostToolUse",
-  stop: "Stop",
-} as const;
-
-const decodeHook = Schema.decodeUnknownSync(
-  Schema.Struct({
-    tool_name: Schema.optional(Schema.String),
-    tool_input: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
-    prompt: Schema.optional(Schema.String),
-  })
-);
-
-const hookCall = (native: Schema.Json) => {
-  const h = decodeHook(native);
-  const tool = h.tool_name === undefined ? undefined : { name: h.tool_name, input: h.tool_input };
-  return { tool, prompt: h.prompt } satisfies HookCall;
-};
-
-const hookOutput = (on: HookOn, d: Decision) => {
-  if (on === "stop") return d.continue === undefined ? {} : { decision: "block", reason: d.continue };
-  if (d.deny !== undefined && on !== "tool.before") return { decision: "block", reason: d.deny };
-  const permissionDecision = d.deny === undefined ? undefined : "deny";
-  return {
-    hookSpecificOutput: {
-      hookEventName: HOOK_EVENTS[on],
-      additionalContext: d.context,
-      permissionDecision: d.input === undefined ? permissionDecision : "allow",
-      permissionDecisionReason: d.deny,
-      updatedInput: d.input,
-    },
-  };
-};
-
 export abstract class Harness<M> {
   agent: Agent;
   readonly io: Io;
   readonly cwd: string;
-  readonly pending = new Map<Id, (m: M) => void>();
+  private readonly replies = new Map<Id, Deferred.Deferred<M, HarnessError> | ((m: M) => void)>();
   protected readonly jsonrpc: string | undefined = "2.0";
-  readonly socket: boolean = false;
   readonly dedupes: boolean = true;
   next = Date.now();
-  running = false;
-  stopped = false;
-  started = 0;
-  first = 0;
   text = "";
-  hooks: Hooks = { call: (_on, native) => hookCall(native), output: (on, d) => hookOutput(on, d) };
 
   constructor(agent: Agent, io: Io, cwd = "") {
     this.agent = agent;
@@ -115,92 +62,98 @@ export abstract class Harness<M> {
     this.cwd = cwd;
   }
 
-  abstract cmd(l: Launch): Spec;
-  abstract start(fresh: boolean): Promise<void>;
-  abstract apply(next: Agent): Promise<void>;
-  abstract send(m: Send): Promise<void>;
-  abstract interrupt(): Promise<void>;
-  abstract line(raw: Schema.Json): Promise<void> | void;
-
-  nativeHooks(names: Readonly<Record<HookOn, string>>, flat = false) {
-    const out: Record<string, Array<Wire>> = {};
-    for (const [i, h] of (this.agent.hooks ?? []).entries()) {
-      const handler = { type: "command", command: this.io.hookCommand(i), timeout: h.timeout ?? 30 };
-      const name = names[h.on];
-      out[name] = [
-        ...(out[name] ?? []),
-        flat && !TOOL_HOOKS.has(h.on) ? handler : { matcher: h.match, hooks: [handler] },
-      ];
-    }
-    return out;
-  }
+  abstract cmd(home: string): Spec;
+  abstract start(fresh: boolean): Operation;
+  abstract apply(next: Agent): Operation;
+  abstract send(m: Send): Operation;
+  abstract interrupt(): Operation;
+  abstract line(raw: Schema.Json): Operation;
 
   mcpStatus({ name, status, error }: McpStatus) {
     this.io.emit({ type: "mcp.status", server: name, status, error: error ?? null });
   }
 
-  async post(method: string, params: Wire, reply: (m: M) => void, id: Id = this.next++) {
-    this.pending.set(id, reply);
-    await this.io.write({ jsonrpc: this.jsonrpc, id, method, params });
-  }
+  post = Effect.fn("Harness.post")({ self: this }, function* post(method: string, params: Wire, reply: (m: M) => void) {
+    const id = this.next++;
+    this.replies.set(id, reply);
+    yield* this.io
+      .write({ jsonrpc: this.jsonrpc, id, method, params })
+      .pipe(Effect.onError(() => Effect.sync(() => this.replies.delete(id))));
+  });
 
-  async rpc(method: string, params: Wire) {
-    const { promise, resolve } = Promise.withResolvers<M>();
-    await this.post(method, params, resolve);
-    return await promise;
+  ask = Effect.fn("Harness.ask")({ self: this }, function* ask(id: Id, message: Wire) {
+    const reply = yield* Deferred.make<M, HarnessError>();
+    this.replies.set(id, reply);
+    return yield* this.io
+      .write(message)
+      .pipe(
+        Effect.andThen(Deferred.await(reply)),
+        Effect.timeoutOrElse({ duration: "60 seconds", orElse: () => harnessFailure("Harness response timed out") }),
+        Effect.ensuring(Effect.sync(() => this.replies.delete(id)))
+      );
+  });
+
+  rpc = Effect.fn("Harness.rpc")({ self: this }, function* rpc(method: string, params: Wire) {
+    const id = this.next++;
+    return yield* this.ask(id, { jsonrpc: this.jsonrpc, id, method, params });
+  });
+
+  disconnect() {
+    for (const reply of this.replies.values()) {
+      if (typeof reply !== "function") Deferred.doneUnsafe(reply, harnessFailure("Harness disconnected"));
+    }
+    this.replies.clear();
   }
 
   resolve(id: Id, m: M) {
-    this.pending.get(id)?.(m);
-    this.pending.delete(id);
+    const reply = this.replies.get(id);
+    if (typeof reply === "function") reply(m);
+    else if (reply) Deferred.doneUnsafe(reply, Effect.succeed(m));
+    this.replies.delete(id);
+  }
+
+  get running() {
+    return this.io.get("turn") !== undefined;
   }
 
   begin(turn = "") {
     if (this.running) return;
-    this.running = true;
-    this.started = Date.now();
-    this.first = 0;
+    this.io.set("started", String(Date.now()));
+    this.io.set("first");
     this.text = "";
     this.io.set("turn", turn);
     this.io.emit({ type: "turn.started" });
   }
 
-  adopt() {
-    this.running = true;
-    this.started = Date.now();
-    this.first = -1;
-  }
-
   recover(fresh: boolean) {
-    if (this.io.get("turn") === undefined) return;
-    this.adopt();
     if (fresh) this.complete({ error: "harness restarted" });
   }
 
   markFirst() {
-    if (this.running && this.first === 0) this.first = Date.now();
+    if (this.running && this.io.get("first") === undefined) this.io.set("first", String(Date.now()));
   }
 
-  async stop() {
-    if (this.running) this.stopped = true;
-    await this.interrupt();
-  }
+  stop = Effect.fn("Harness.stop")({ self: this }, function* stop() {
+    if (!this.running || this.io.get("stopped") !== undefined) return;
+    yield* this.interrupt();
+    this.io.set("stopped", "1");
+  });
 
   complete(d: Done) {
     if (!this.running) return;
-    const error = this.stopped ? "interrupted" : (d.error ?? null);
+    const error = this.io.get("stopped") === undefined ? (d.error ?? null) : "interrupted";
+    const started = Number(this.io.get("started") ?? Date.now());
+    const first = this.io.get("first");
+    this.io.set("stopped");
     this.io.set("turn");
     this.io.emit({
       type: "turn.completed",
       result: error === null ? (d.result ?? this.text) : null,
       error,
-      duration_ms: d.duration_ms ?? Date.now() - this.started,
-      ttft_ms: this.first > 0 ? this.first - this.started : null,
+      duration_ms: d.duration_ms ?? Date.now() - started,
+      ttft_ms: first === undefined ? null : Number(first) - started,
       cost_usd: d.cost_usd ?? null,
       tokens: d.tokens ?? null,
     });
-    this.running = false;
-    this.stopped = false;
-    this.io.emit({ type: "session.idle" });
   }
 }

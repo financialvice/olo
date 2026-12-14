@@ -1,0 +1,47 @@
+import { Config, Effect, Predicate, Redacted, Schedule, Stream } from "effect";
+import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
+import { HttpApiClient } from "effect/http-api";
+
+import { Api } from "../src/api.ts";
+import type { EventQuery } from "../src/api.ts";
+
+export const connection = Effect.gen(function* connect() {
+  const url = yield* Config.URL("OLO_URL");
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) {
+    return yield* Effect.fail("HTTPS required");
+  }
+  const key = yield* Config.Redacted("OLO_KEY");
+  return { origin: url.origin, headers: { authorization: `Bearer ${Redacted.value(key)}` } };
+});
+export const http = Effect.gen(function* authorizedClient() {
+  const { origin, headers } = yield* connection;
+  return (yield* HttpClient.HttpClient).pipe(
+    HttpClient.mapRequest(HttpClientRequest.prependUrl(origin)),
+    HttpClient.mapRequest(HttpClientRequest.setHeaders(headers))
+  );
+});
+export const client = http.pipe(Effect.flatMap((httpClient) => HttpApiClient.makeWith(Api, { httpClient })));
+
+export const retryIdempotent = Effect.retry({
+  schedule: Schedule.min([Schedule.exponential(200), Schedule.spaced("5 seconds")]).pipe(Schedule.jittered),
+  times: 8,
+  while: (e: unknown) =>
+    Predicate.isTagged(e, "Internal") ||
+    Predicate.isTagged(e, "Unavailable") ||
+    HttpClient.isTransientError(e) ||
+    (HttpClientError.isHttpClientError(e) && e.response !== undefined && HttpClient.isTransientResponse(e.response)),
+});
+
+export const pages = (
+  threads: Effect.Success<typeof client>["threads"],
+  { after = 0, wait = 25, ...query }: EventQuery,
+  id?: string
+) =>
+  Stream.unfold(after, (cursor) => {
+    const request = { query: { ...query, after: cursor, wait } };
+    const read = id === undefined ? threads.activity(request) : threads.events({ ...request, params: { id } });
+    return read.pipe(
+      retryIdempotent,
+      Effect.map((page) => [page, page.next] as const)
+    );
+  }).pipe(Stream.takeUntil((page) => page.done));

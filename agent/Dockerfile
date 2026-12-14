@@ -1,5 +1,5 @@
 FROM oven/bun:1
-RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl git ripgrep jq procps && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends bash bubblewrap ca-certificates curl git jq procps python3 ripgrep && rm -rf /var/lib/apt/lists/*
 COPY dist/install.js /olo/install.js
 RUN bun /olo/install.js
-WORKDIR /workspace
+WORKDIR /work

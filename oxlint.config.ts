@@ -19,8 +19,5 @@ export default defineConfig({
     "landmines/max-exports-per-module": "off",
     "landmines/max-file-lines": "off",
   },
-  overrides: [
-    { files: ["agent/agent.ts"], rules: { "no-console": "off" } },
-    { files: ["cloudflare.config.ts"], rules: { "import/no-namespace": "off" } },
-  ],
+  overrides: [{ files: ["agent/agent.ts"], rules: { "no-console": "off" } }],
 });

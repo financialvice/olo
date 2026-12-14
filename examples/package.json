@@ -1,0 +1,11 @@
+{
+  "name": "olo-examples",
+  "private": true,
+  "bin": {
+    "olo": "./cli/olo.ts"
+  },
+  "scripts": {
+    "build": "bun build --compile --target=browser effect-ui/index.html --outdir=effect-ui/dist",
+    "typecheck": "tsc -p . && tsc -p cli"
+  }
+}

@@ -199,10 +199,10 @@
       <div style="display: flex; justify-content: space-between">
         <b>olo</b> <a href="#keys" class="muted small">keys</a>
       </div>
-      <h2>Workspaces <a href="#neww" class="small">+ new</a></h2>
-      <ul id="workspaces"></ul>
-      <h2>Sessions <a href="#new" id="newsession" class="small">+ new</a></h2>
-      <ul id="sessions"></ul>
+      <h2>Hosts <a href="#neww" class="small">+ new</a></h2>
+      <ul id="hosts"></ul>
+      <h2>Threads <a href="#new" id="newthread" class="small">+ new</a></h2>
+      <ul id="threads"></ul>
     </aside>
     <main id="main"></main>
     <script type="module">
@@ -230,13 +230,13 @@
       const brief = (v, n = 160) =>
         (typeof v === "string" ? v : JSON.stringify(v ?? "")).replace(/\s+/g, " ").slice(0, n);
       const where = () => {
-        const [kind = "", id = ""] = location.hash.slice(1).split(":");
+        const [kind = "", id = ""] = location.hash.slice(1).split("?")[0].split(":");
         return { kind, id };
       };
       const state = {
         connect: {},
-        workspaces: [],
-        sessions: [],
+        hosts: [],
+        threads: [],
         accounts: [],
         loop: 0,
         drawn: "",
@@ -250,49 +250,51 @@
         });
         if (r.status === 401) signedOut();
         const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.error ?? `${r.status}`);
+        if (!r.ok) throw new Error(j.error ?? `${r.status}`, { cause: r.status });
         return j;
       };
       const oops = (err) => alert(err.message);
 
-      const wsKind = (w) => (w.kind === "remote" ? "remote" : "cloud");
-      const wsState = (w) => {
+      const hostName = (w) => (w.kind === "remote" && w.hostname) || short(w.id);
+      const hostKind = (w) => (w.kind === "remote" ? "remote" : "cloud");
+      const hostState = (w) => {
         if (w.kind === "remote") return w.connected ? "connected" : "offline";
         if (w.running) return "running";
         return w.paused ? "paused" : "stopped";
       };
-      const wsDot = (w) => (["running", "connected"].includes(wsState(w)) ? "●" : "○");
-      const sState = (s) => (s.status === "ended" ? "ended" : s.running ? "working…" : "idle");
+      const hostDot = (w) => (["running", "connected"].includes(hostState(w)) ? "●" : "○");
+      const sState = (s) =>
+        s.status === "ended" ? "ended" : s.waiting ? "waiting for host" : s.running ? "working…" : "idle";
       const sDot = (s) => (s.status === "ended" ? "–" : s.running ? "◐" : "○");
       const focused = () => {
         const { kind, id } = where();
         if (kind === "w" || kind === "new") return id || undefined;
-        return state.sessions.find((s) => s.id === id)?.workspace;
+        return state.threads.find((s) => s.id === id)?.host;
       };
 
       const sidebar = () => {
         const { id } = where();
         const ws = focused();
-        $("newsession").href = `#new:${ws ?? ""}`;
-        $("workspaces").replaceChildren(
-          ...state.workspaces.map((w) =>
+        $("newthread").href = where().kind === "w" ? `#new:${ws}` : "#new";
+        $("hosts").replaceChildren(
+          ...state.hosts.map((w) =>
             h(
               "li",
               {},
               h(
                 "a",
                 { href: `#w:${w.id}`, class: w.id === ws ? "on" : "" },
-                h("span", {}, wsDot(w)),
-                h("span", { class: "name mono" }, short(w.id)),
-                h("span", { class: "muted small" }, `${wsKind(w)} · ${wsState(w)}`)
+                h("span", {}, hostDot(w)),
+                h("span", { class: "name mono" }, hostName(w)),
+                h("span", { class: "muted small" }, `${hostKind(w)} · ${hostState(w)}`)
               )
             )
           )
         );
-        if (!state.workspaces.length) $("workspaces").append(h("li", { class: "muted small" }, "none yet"));
-        const sessions = state.sessions.filter((s) => !ws || s.workspace === ws);
-        $("sessions").replaceChildren(
-          ...sessions.map((s) =>
+        if (!state.hosts.length) $("hosts").append(h("li", { class: "muted small" }, "none yet"));
+        const threads = state.threads.filter((s) => where().kind !== "w" || s.host === ws);
+        $("threads").replaceChildren(
+          ...threads.map((s) =>
             h(
               "li",
               {},
@@ -306,18 +308,28 @@
             )
           )
         );
-        if (!sessions.length)
-          $("sessions").append(h("li", { class: "muted small" }, ws ? "none in this workspace" : "none yet"));
+        if (!threads.length)
+          $("threads").append(h("li", { class: "muted small" }, ws ? "none on this host" : "none yet"));
       };
 
+      const allThreads = async () => {
+        const items = [];
+        let before = "";
+        for (;;) {
+          const page = await api("/threads?limit=500" + before);
+          items.push(...page);
+          if (page.length < 500) return items;
+          before = "&before=" + encodeURIComponent(items.at(-1).id);
+        }
+      };
       const refresh = async () => {
-        const [w, s] = await Promise.all([api("/workspaces"), api("/sessions")]);
-        state.workspaces = w;
-        state.sessions = s;
+        const [w, s] = await Promise.all([api("/hosts"), allThreads()]);
+        state.hosts = w;
+        state.threads = s;
         sidebar();
         const { kind, id } = where();
-        const cur = state.workspaces.find((x) => x.id === id);
-        if (kind === "w" && cur && JSON.stringify(cur) !== state.drawn) workspaceView(id);
+        const cur = state.hosts.find((x) => x.id === id);
+        if (kind === "w" && cur && JSON.stringify(cur) !== state.drawn) hostView(id);
       };
 
       const view = (top, body, footer) => {
@@ -375,7 +387,7 @@
             { class: "col" },
             "Signed out. ",
             h("a", { href: "", onclick: () => location.reload() }, "Reload"),
-            " to sign in again."
+            " after checking OLO_KEY."
           )
         );
         throw new Error("signed out");
@@ -422,21 +434,21 @@
       };
 
       const connect = async (id) => {
-        const k = await api("/keys", { name: `workspace ${short(id)}` });
+        const k = await api(`/hosts/${id}/pair`, {});
         state.connect[id] = k.key;
-        workspaceView(id);
+        hostView(id);
       };
 
-      const workspaceView = async (id) => {
-        const w = state.workspaces.find((x) => x.id === id) ?? (await api(`/workspaces/${id}`));
+      const hostView = async (id) => {
+        const w = state.hosts.find((x) => x.id === id) ?? (await api(`/hosts/${id}`));
         state.drawn = JSON.stringify(w);
-        const sessions = state.sessions.filter((s) => s.workspace === id);
+        const threads = state.threads.filter((s) => s.host === id);
         const pause = h(
           "button",
           {
             onclick: async () => {
               pause.disabled = true;
-              await api(`/workspaces/${id}/pause`, {}).catch(oops);
+              await api(`/hosts/${id}/pause`, {}).catch(oops);
               await refresh();
             },
           },
@@ -446,24 +458,30 @@
           "button",
           {
             onclick: async () => {
-              if (!confirm("Delete this workspace and its files?")) return;
-              await api(`/workspaces/${id}`, undefined, "DELETE").catch(oops);
+              if (
+                !confirm(
+                  w.kind === "remote"
+                    ? "Disconnect this host? Its files will stay on the machine."
+                    : "Delete this host and its files?"
+                )
+              )
+                return;
+              try {
+                await api(`/hosts/${id}`, undefined, "DELETE");
+              } catch (err) {
+                return oops(err);
+              }
               await refresh();
               location.hash = "";
             },
           },
           "Delete"
         );
+        if (w.connected) delete state.connect[id];
         const key = state.connect[id];
-        const code = h(
-          "code",
-          {},
-          `curl -fsSL ${location.origin}/connect | OLO_KEY=`,
-          h("span", { class: "secret" }, key ?? ""),
-          ` OLO_WORKSPACE=${id} sh`
-        );
+        const code = h("code", {}, h("span", { class: "secret" }, key ?? ""));
         view(
-          [h("h1", { class: "mono" }, `${wsDot(w)} ${id}`), w.kind !== "remote" && w.running ? pause : null, remove],
+          [h("h1", { class: "mono" }, `${hostDot(w)} ${id}`), w.kind !== "remote" && w.running ? pause : null, remove],
           [
             h(
               "table",
@@ -474,19 +492,19 @@
                 h("td", { class: "muted" }, "kind"),
                 h("td", {}, w.kind === "remote" ? "your machine" : "cloud container")
               ),
-              h("tr", {}, h("td", { class: "muted" }, "status"), h("td", {}, wsState(w))),
+              h("tr", {}, h("td", { class: "muted" }, "status"), h("td", {}, hostState(w))),
               h("tr", {}, h("td", { class: "muted" }, "directory"), h("td", { class: "mono" }, w.cwd ?? "—")),
-              h("tr", {}, h("td", { class: "muted" }, "sessions"), h("td", {}, String(sessions.length)))
+              h("tr", {}, h("td", { class: "muted" }, "threads"), h("td", {}, String(threads.length)))
             ),
             w.kind === "remote" && !w.connected && !key
-              ? h("p", {}, h("button", { onclick: () => connect(id).catch(oops) }, "Create connect command"))
+              ? h("p", {}, h("button", { onclick: () => connect(id).catch(oops) }, "Create pairing key"))
               : null,
             w.kind === "remote" && !w.connected && key
               ? [
                   h(
                     "p",
                     {},
-                    "Run this on the machine you want to use (this page updates once it connects). It includes a new API key, shown once:"
+                    "Give this key to the host app on your machine. Pairing allows your Olo account to run commands as you. Creating a new key revokes the previous one."
                   ),
                   h(
                     "div",
@@ -496,25 +514,31 @@
                       "button",
                       {
                         onclick: (e) => {
-                          navigator.clipboard.writeText(code.textContent);
+                          navigator.clipboard.writeText(key);
                           e.target.textContent = "Copied";
                         },
                       },
                       "Copy"
                     )
                   ),
+                  h(
+                    "details",
+                    {},
+                    h("summary", {}, "Terminal setup"),
+                    h("code", {}, `curl -fsSL "$OLO_URL/install" | OLO_PAIR="$PAIRING_KEY" sh`)
+                  ),
                 ]
               : null,
-            h("p", {}, h("a", { href: `#new:${id}` }, h("button", {}, "New session here"))),
+            h("p", {}, h("a", { href: `#new:${id}` }, h("button", {}, "New thread here"))),
           ]
         );
       };
 
-      const newWorkspaceView = () => {
+      const newHostView = () => {
         const make = (body) => async (e) => {
           e.target.disabled = true;
           try {
-            const w = await api("/workspaces", body);
+            const w = await api("/hosts", body);
             await refresh();
             location.hash = `w:${w.id}`;
           } catch (err) {
@@ -523,9 +547,13 @@
           }
         };
         view(
-          [h("h1", {}, "New workspace")],
+          [h("h1", {}, "New host")],
           [
-            h("p", {}, "A workspace is the machine your agents work in. Sessions in one workspace share its files."),
+            h(
+              "p",
+              {},
+              "Connect a machine once and run many threads. Each thread starts in a fresh folder unless you choose one."
+            ),
             h(
               "p",
               {},
@@ -537,7 +565,7 @@
         );
       };
 
-      const newSessionView = (workspace) => {
+      const newThreadView = (host) => {
         let harness = localStorage.getItem("olo.harness") ?? "claude";
         const account = h("select", {});
         const slot = h("span", {});
@@ -568,7 +596,7 @@
         const choose = (name) => {
           harness = name;
           localStorage.setItem("olo.harness", name);
-          const mine = state.accounts.filter((a) => a.harness === null || a.harness === name);
+          const mine = state.accounts.filter((a) => a.harness === name);
           account.replaceChildren(...mine.map((a) => h("option", { value: a.name }, a.name)));
           if (mine.some((a) => a.name === name)) account.value = name;
           repick();
@@ -577,10 +605,17 @@
         const place = h(
           "select",
           {},
-          h("option", { value: "" }, "new cloud workspace"),
-          state.workspaces.map((w) => h("option", { value: w.id }, `${short(w.id)} · ${wsKind(w)} · ${wsState(w)}`))
+          h("option", { value: "" }, "new cloud host"),
+          ...state.hosts.map((w) => h("option", { value: w.id }, `${hostName(w)} · ${hostKind(w)} · ${hostState(w)}`))
         );
-        place.value = workspace ?? "";
+        const folder = h("input", {
+          placeholder: "New folder for this thread",
+          size: 32,
+          value: new URLSearchParams(location.hash.split("?")[1]).get("cwd") ?? "",
+        });
+        place.onchange = () => {
+          folder.value = "";
+        };
         const text = h("textarea", { rows: 6, placeholder: "What should the agent do?" });
         const start = h(
           "button",
@@ -589,10 +624,11 @@
               if (!text.value.trim()) return text.focus();
               start.disabled = true;
               try {
-                const s = await api("/sessions", {
+                const s = await api("/threads", {
                   agent: { harness, ...pick.value() },
                   account: account.value,
-                  workspace: place.value || undefined,
+                  host: place.value || undefined,
+                  cwd: folder.value.trim() || undefined,
                   input: text.value.trim(),
                 });
                 await refresh();
@@ -603,22 +639,29 @@
               }
             },
           },
-          "Start session"
+          "Start thread"
         );
         text.onkeydown = (e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start.click();
         };
         view(
-          [h("h1", {}, "New session")],
+          [h("h1", {}, "New thread")],
           [
             h("label", {}, "harness ", harnesses),
             h("label", {}, "account ", account, " ", slot),
-            h("label", {}, "workspace ", place),
+            h("label", {}, "host ", place),
+            h("label", {}, "folder ", folder),
+            h(
+              "p",
+              { class: "muted small" },
+              "Use an absolute path or a folder under the host’s work directory. Threads in the same folder share edits."
+            ),
             text,
             h("p", {}, start, h("span", { class: "muted small" }, "  ⌘↵")),
           ]
         );
         choose(harness);
+        place.value = host ?? "";
         text.focus();
       };
 
@@ -644,22 +687,22 @@
       const markdown = (text) =>
         text.split(/```[\w-]*\n?/).map((part, i) => (i % 2 ? h("pre", {}, part.replace(/\n$/, "")) : inline(part)));
 
-      const sessionView = async (id) => {
-        let s = await api(`/sessions/${id}`);
+      const threadView = async (id) => {
+        let s = await api(`/threads/${id}`);
         const account = state.accounts.find((a) => a.name === s.account);
         const status = h("span", { class: "muted" });
         const pick = pickers(account, s.agent, async (patch) => {
-          await api(`/sessions/${id}`, patch, "PATCH").catch(oops);
+          await api(`/threads/${id}`, patch, "PATCH").catch(oops);
         });
-        const interrupt = h("button", { onclick: () => api(`/sessions/${id}/interrupt`, {}).catch(oops) }, "Interrupt");
+        const interrupt = h("button", { onclick: () => api(`/threads/${id}/interrupt`, {}).catch(oops) }, "Interrupt");
         const end = h(
           "button",
           {
             onclick: async () => {
-              if (!confirm("End this session?")) return;
-              await api(`/sessions/${id}`, undefined, "DELETE").catch(oops);
+              if (!confirm("End this thread?")) return;
+              await api(`/threads/${id}`, undefined, "DELETE").catch(oops);
               await refresh();
-              location.hash = `w:${s.workspace}`;
+              location.hash = `w:${s.host}`;
             },
           },
           "End"
@@ -672,7 +715,7 @@
               const t = text.value.trim();
               if (!t) return;
               text.value = "";
-              await api(`/sessions/${id}/messages`, { text: t }).catch(oops);
+              await api(`/threads/${id}/messages`, { text: t }).catch(oops);
             },
           },
           "Send"
@@ -695,7 +738,12 @@
             h("span", { class: "muted small" }, s.account),
             pick.model,
             pick.effort,
-            h("a", { href: `#w:${s.workspace}`, class: "mono small", title: "workspace" }, short(s.workspace)),
+            h(
+              "a",
+              { href: `#w:${s.host}`, class: "mono small", title: "host" },
+              hostName(state.hosts.find((w) => w.id === s.host) ?? { id: s.host })
+            ),
+            h("a", { href: `#new:${s.host}?cwd=${encodeURIComponent(s.cwd)}`, title: s.cwd }, "+ same folder"),
             status,
             interrupt,
             end,
@@ -730,14 +778,17 @@
         };
         const render = ({ type, data: d }) => {
           if (type === "message") {
+            set({ running: true });
             steps = null;
             return add(h("div", { class: "you" }, d.text));
           }
+          if (type === "host.disconnected") return set({ waiting: true });
+          if (type === "host.reconnected" || type === "host.ready") set({ waiting: false });
           if (type === "turn.started") return set({ running: true });
-          if (type === "session.idle") return set({ running: false });
-          if (type === "session.ended") {
+          if (type === "thread.idle") return set({ running: false, waiting: false });
+          if (type === "thread.ended") {
             set({ status: "ended", running: false });
-            return add(h("p", { class: "muted small" }, "session ended"));
+            return add(h("p", { class: "muted small" }, "thread ended"));
           }
           if (type === "agent.updated") {
             pick.set(d.agent);
@@ -753,26 +804,29 @@
             add(h("div", { class: "reply" }, markdown(d.result ?? "")));
             return add(h("div", { class: "muted small" }, `${(d.duration_ms / 1000).toFixed(1)}s${cost}`));
           }
-          if (type === "session.error") return add(h("div", { class: "err" }, d.message));
+          if (type === "thread.error") return add(h("div", { class: "err" }, d.message));
           if (type === "agent.output") return step(describe(d.message));
           if (type === "hook") return step(`hook ${d.on}${d.error ? ` ✗ ${d.error}` : ""}`);
           if (type === "agent.ready")
             return step(`${d.runtime} ready${d.resumed ? " (resumed)" : ""} · ${d.startup_ms}ms`);
-          if (type === "workspace.ready") return step(`workspace ready · ${d.ms}ms`);
-          if (type === "session.created") return;
+          if (type === "host.ready") return step(`host ready · ${d.ms}ms`);
+          if (type === "thread.created") return;
           return step(`${type} ${brief(d)}`);
         };
         const n = state.loop;
         let after = 0;
         while (n === state.loop) {
           try {
-            const r = await api(`/sessions/${id}/events?after=${after}&wait=25`);
+            const r = await api(`/threads/${id}/events?after=${after}&wait=25`);
             if (n !== state.loop) return;
             r.events.forEach(render);
-            if (r.events.some((e) => ["turn.started", "turn.completed", "session.ended"].includes(e.type))) refresh();
+            if (r.events.some((e) => ["message", "turn.started", "thread.idle", "thread.ended"].includes(e.type)))
+              refresh();
+            if (r.done) return;
             after = r.next;
           } catch (err) {
             add(h("div", { class: "err" }, err.message));
+            if (err.cause >= 400 && err.cause < 500) return;
             await new Promise((ok) => setTimeout(ok, 3000));
           }
         }
@@ -785,8 +839,8 @@
             h(
               "p",
               {},
-              state.sessions.length ? "Pick a session, or " : "",
-              h("a", { href: "#new" }, h("button", {}, "start a new session"))
+              state.threads.length ? "Pick a thread, or " : "",
+              h("a", { href: "#new" }, h("button", {}, "start a new thread"))
             ),
           ]
         );
@@ -794,10 +848,10 @@
       const route = () => {
         sidebar();
         const { kind, id } = where();
-        if (kind === "s") return sessionView(id).catch(failed("Session"));
-        if (kind === "w") return workspaceView(id).catch(failed("Workspace"));
-        if (kind === "new") return newSessionView(id || undefined);
-        if (kind === "neww") return newWorkspaceView();
+        if (kind === "s") return threadView(id).catch(failed("Thread"));
+        if (kind === "w") return hostView(id).catch(failed("Host"));
+        if (kind === "new") return newThreadView(id || undefined);
+        if (kind === "neww") return newHostView();
         if (kind === "keys") return keysView().catch(failed("API keys"));
         return home();
       };

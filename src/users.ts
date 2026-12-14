@@ -1,8 +1,32 @@
 import { DurableObject } from "cloudflare:workers";
+import { Effect, Request, RequestResolver, Schema } from "effect";
 
+import { indexThread, listThreads } from "../reylo/dist/queries.ts";
+import { Conflict, DEFAULT_IDLE, Invalid, Missing, ThreadSummary } from "./api.ts";
+import type { Environment, EventQuery, FeedbackItem, Host, ListThreads, RecordedEvent } from "./api.ts";
+import { Journal } from "./events.ts";
 import { sha256 } from "./util.ts";
 
-export type Indexed = "workspace" | "session";
+export interface Attachment {
+  name: string;
+  type: string;
+  data: Uint8Array;
+}
+
+export interface Entry {
+  path: string;
+  bytes?: number;
+  mode: number;
+  link?: string;
+  hash?: string;
+  blob?: string;
+  offset?: number;
+}
+
+const entryKey = (id: string, root: string, path: string) =>
+  path.startsWith("work/") ? `fs:${root}/${path.slice(5)}` : `sessions:${id}/${path.slice(6)}`;
+const overlap = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+const parseThread = Schema.decodeUnknownSync(Schema.fromJsonString(ThreadSummary));
 
 interface KeyInfo {
   id: string;
@@ -11,8 +35,200 @@ interface KeyInfo {
   hash: string;
 }
 
-export class User extends DurableObject<Env> {
+type Events = ReadonlyArray<typeof RecordedEvent.Type>;
+class Publication extends Request.Class<{ summary: ThreadSummary; events: Events }, void> {}
+
+export class User extends DurableObject {
   kv = this.ctx.storage.kv;
+  journal = new Journal(this.ctx.storage);
+
+  environments() {
+    return [...this.kv.list<Environment>({ prefix: "env:" })].map(([k, v]) => ({ name: k.slice(4), ...v }));
+  }
+
+  setEnvironment(name: string, settings: Environment | null) {
+    const key = `env:${name}`;
+    if (settings === null) this.kv.delete(key);
+    else this.kv.put(key, settings);
+    return { name, ...settings };
+  }
+
+  resolveEnvironment(environment: string) {
+    const settings = this.kv.get<Environment>(`env:${environment}`);
+    if (!settings) throw new Missing({ error: "environment not found" });
+    const { compute = "cloudflare", image, idleTimeout = DEFAULT_IDLE } = settings;
+    if (compute === "cloudflare" && image !== undefined && !this.env.IMAGES.split(",").includes(image)) {
+      throw new Invalid({ error: "Unknown Cloudflare image binding" });
+    }
+    if (compute !== "cloudflare" && this.provider(compute) === undefined) {
+      throw new Invalid({ error: "Connect the compute provider first" });
+    }
+    return { ...settings, compute, environment, idleTimeout };
+  }
+
+  provider(name: string, key?: string | null) {
+    const field = `provider:${name}`;
+    if (key !== undefined) {
+      if ([...this.kv.list<string>({ prefix: "using:" })].some(([, v]) => v === name)) {
+        throw new Conflict({ error: "provider in use" });
+      }
+      if (key === null) this.kv.delete(field);
+      else this.kv.put(field, key);
+    }
+    return this.kv.get<string>(field);
+  }
+
+  mount(id: string, path: string, compute: string) {
+    if (compute !== "cloudflare" && this.provider(compute) === undefined) {
+      throw new Missing({ error: "provider key not found" });
+    }
+    this.writable(path, id);
+    const current = this.kv.get<Entry>(`fs:${path}`);
+    if (current?.blob !== undefined || current?.link !== undefined) throw new Conflict({ error: "path conflict" });
+    this.kv.put(`mount:${id}`, path);
+    this.kv.put(`using:${id}`, compute);
+    return this.tree(path, id);
+  }
+
+  unmount(info: typeof Host.Type, permanent = false) {
+    const { id } = info;
+    if (permanent) {
+      this.clear(`sessions:${id}`, true);
+      this.removeHost(id);
+    } else this.index(info);
+    this.kv.delete(`mount:${id}`);
+    this.kv.delete(`using:${id}`);
+  }
+
+  writable(path: string, id?: string) {
+    for (const [k, v] of this.kv.list<string>({ prefix: "mount:" })) {
+      if (k !== `mount:${id}` && overlap(path, v)) throw new Conflict({ error: "path in use" });
+    }
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const parent = this.kv.get<Entry>(`fs:${parts.slice(0, i).join("/")}`);
+      if (parent?.blob !== undefined || parent?.link !== undefined) throw new Conflict({ error: "path conflict" });
+    }
+  }
+
+  copy(id: string, from: string, to: string) {
+    this.writable(from, id);
+    this.writable(to);
+    if (overlap(from, to)) throw new Conflict({ error: "fork paths overlap" });
+    const prefix = `fs:${from}/`;
+    this.ctx.storage.transactionSync(() => {
+      const blobs: Array<string> = [];
+      for (const [key, entry] of this.kv.list<Entry>({ prefix })) {
+        this.kv.put(`fs:${to}/${key.slice(prefix.length)}`, entry);
+        if (entry.blob !== undefined) blobs.push(entry.blob);
+      }
+      this.collect([], blobs, true);
+    });
+  }
+
+  tree(path: string, id: string) {
+    const entries: Array<Entry> = [];
+    for (const [root, prefix] of [
+      ["work/", `fs:${path}/`],
+      ["homes/", `sessions:${id}/`],
+    ] as const) {
+      for (const [key, v] of this.kv.list<Entry>({ prefix })) {
+        entries.push({ ...v, path: root + key.slice(prefix.length) });
+      }
+    }
+    return entries;
+  }
+
+  listFiles(path?: string) {
+    return [...this.kv.list<Entry>({ prefix: path === undefined ? "fs:" : `fs:${path}/` })].flatMap(([key, v]) =>
+      v.blob === undefined ? [] : [{ path: key.slice(3), bytes: v.bytes ?? 0 }]
+    );
+  }
+
+  collect(removed: Array<string>, added: Array<string> = [], copied = false) {
+    for (const [blob, refs] of Map.groupBy(added, (v) => v)) {
+      const key = `refs:${blob}`;
+      const count = copied ? (this.kv.get<number>(key) ?? 1) : 0;
+      if (copied || refs.length > 1) this.kv.put(key, count + refs.length);
+    }
+    const garbage: Array<string> = [];
+    for (const [blob, refs] of Map.groupBy(removed, (v) => v)) {
+      const key = `refs:${blob}`;
+      const left = (this.kv.get<number>(key) ?? 1) - refs.length;
+      if (left > 0) this.kv.put(key, left);
+      else {
+        this.kv.delete(key);
+        garbage.push(blob);
+      }
+    }
+    this.discard(garbage);
+  }
+  private discard(garbage: Array<string>) {
+    for (let i = 0; i < garbage.length; i += 1000) {
+      this.ctx.waitUntil(this.env.FILES.delete(garbage.slice(i, i + 1000)));
+    }
+  }
+  file(path: string, entry?: Entry) {
+    const key = `fs:${path}`;
+    const old = this.kv.get<Entry>(key);
+    if (entry) {
+      this.writable(path);
+      if ((old && old.blob === undefined) || [...this.kv.list({ prefix: `${key}/`, limit: 1 })].length) {
+        throw new Conflict({ error: "path conflict" });
+      }
+      this.kv.put(key, entry);
+      if (old?.blob !== undefined) this.collect([old.blob]);
+    }
+    return old;
+  }
+
+  confirmUpload(staged: Array<[string, string]>, id?: string) {
+    const root = id === undefined ? "" : this.kv.get<string>(`mount:${id}`);
+    if (root === undefined) return false;
+    const missing = staged.filter(([path, blob]) => {
+      const key = id === undefined ? `fs:${path}` : entryKey(id, root, path);
+      return this.kv.get<Entry>(key)?.blob !== blob;
+    });
+    this.discard(missing.flatMap(([, blob]) => (this.kv.get(`refs:${blob}`) === undefined ? [blob] : [])));
+    return missing.length === 0;
+  }
+
+  remove(path: string, recursive: boolean) {
+    this.writable(path);
+    return this.clear(`fs:${path}`, recursive);
+  }
+
+  private clear(key: string, recursive: boolean) {
+    const entries = [...this.kv.list<Entry>({ prefix: `${key}/`, limit: recursive ? undefined : 1 })];
+    if (!recursive && entries.length) throw new Conflict({ error: "Directory not empty. Use recursive=true." });
+    const file = this.kv.get<Entry>(key);
+    if (file) entries.push([key, file]);
+    const garbage: Array<string> = [];
+    for (const [k, entry] of entries) {
+      this.kv.delete(k);
+      if (entry.blob !== undefined) garbage.push(entry.blob);
+    }
+    this.collect(garbage);
+    return { ok: entries.length > 0 };
+  }
+
+  commit(id: string, changes: ReadonlyMap<string, Entry | undefined>) {
+    const root = this.kv.get<string>(`mount:${id}`);
+    if (root === undefined) throw new Conflict({ error: "path lease expired" });
+    const garbage: Array<string> = [];
+    const added: Array<string> = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const [p, entry] of changes) {
+        const key = entryKey(id, root, p);
+        const prev = this.kv.get<Entry>(key)?.blob;
+        if (entry?.blob !== undefined && entry.blob !== prev) added.push(entry.blob);
+        if (prev !== undefined && prev !== entry?.blob) garbage.push(prev);
+        if (entry) this.kv.put(key, entry);
+        else this.kv.delete(key);
+      }
+      this.collect(garbage, added);
+    });
+  }
 
   get keys() {
     return this.kv.get<Array<KeyInfo>>("keys") ?? [];
@@ -26,23 +242,101 @@ export class User extends DurableObject<Env> {
     return { id: info.id, name: info.name, key };
   }
 
+  submitFeedback(text: string, attachments: Array<Attachment>) {
+    const created = Date.now();
+    const id = `${created}-${crypto.randomUUID()}`;
+    const day = Math.floor(created / 86_400_000);
+    const usage = this.kv.get<{ day: number; bytes: number }>("usage");
+    const bytes =
+      attachments.reduce((sum, file) => sum + file.data.byteLength, new TextEncoder().encode(text).length) +
+      (usage?.day === day ? usage.bytes : 0);
+    if (bytes > this.env.FEEDBACK_DAILY_BYTES) return null;
+    return this.ctx.storage.transactionSync(() => {
+      const files = attachments.map(({ name, type, data }) => {
+        const file = crypto.randomUUID();
+        this.kv.put(`file:${file}`, data);
+        return { id: file, name, type, bytes: data.byteLength };
+      });
+      this.kv.put("usage", { day, bytes });
+      this.kv.put(`feedback:${id}`, { id, created, text: text.trim(), files } satisfies FeedbackItem);
+      return { id };
+    });
+  }
+
+  attachment(id: string) {
+    return this.kv.get<Uint8Array>(`file:${id}`);
+  }
+
+  feedback(before?: string) {
+    const end = before === undefined ? undefined : `feedback:${before}`;
+    const rows = this.kv.list<FeedbackItem>({ prefix: "feedback:", end, reverse: true, limit: 50 });
+    return [...rows].map(([, item]) => item);
+  }
+
   accounts(add?: string) {
-    const names = [
-      ...new Set([...(this.kv.get<Array<string>>("accounts") ?? []), ...(add === undefined ? [] : [add])]),
-    ];
-    this.kv.put("accounts", names.toSorted());
-    return names.toSorted();
+    const names = this.kv.get<Array<string>>("accounts") ?? [];
+    if (add === undefined || names.includes(add)) return names;
+    const sorted = [...names, add].toSorted();
+    this.kv.put("accounts", sorted);
+    return sorted;
   }
 
-  index(kind: Indexed, id: string, on = true) {
-    if (on) this.kv.put(`${kind}:${id}`, Date.now());
-    else this.kv.delete(`${kind}:${id}`);
+  private readonly publications = RequestResolver.fromFunctionBatched<Publication>((entries) =>
+    this.ctx.storage.transactionSync(() => entries.map(({ request }) => this.indexActivity(request)))
+  ).pipe(RequestResolver.batchN(32));
+
+  private indexActivity({ summary, events }: Publication) {
+    const { id, created, status } = summary;
+    indexThread.runSync(this.journal.sql, { id, created, status, details: JSON.stringify(summary) });
+    for (const { seq, t, type, data } of events) {
+      this.journal.append({ key: `${id}:${seq}`, thread: id, source: seq, t, type, data: JSON.stringify(data) });
+    }
   }
 
-  indexed(kind: Indexed) {
-    const items = [...this.kv.list<number>({ prefix: `${kind}:` })];
+  async publish(summary: ThreadSummary, events: Events) {
+    return await Effect.runPromise(Effect.request(new Publication({ summary, events }), this.publications));
+  }
+
+  async activity(query: EventQuery) {
+    return await this.journal.poll(query);
+  }
+
+  threads({ prefix = "", limit = 100, host, harness, status = "active", before }: ListThreads) {
+    return listThreads
+      .runSync(this.journal.sql, {
+        prefix,
+        scope: `${prefix.slice(0, 49)}*`,
+        status,
+        host: host ?? "",
+        hosts: `${host?.slice(0, 49) ?? ""}*`,
+        harness: harness ?? "*",
+        before: before ?? "",
+        size: limit,
+      })
+      .map((row) => parseThread(row.details));
+  }
+
+  removeHost(id: string) {
+    this.kv.delete(`host:${id}`);
+  }
+
+  index(info: typeof Host.Type) {
+    const key = `host:${info.id}`;
+    const row = this.kv.get<number | typeof Host.Type>(key);
+    const created = typeof row === "number" ? row : (row?.created ?? Date.now());
+    this.kv.put(key, { ...info, created });
+  }
+
+  hosts() {
+    const live = new Set([...this.kv.list({ prefix: "using:" })].map(([k]) => k.slice(6)));
+    const items = [...this.kv.list<number | typeof Host.Type>({ prefix: "host:" })];
     return items
-      .map(([k, created]) => ({ id: k.slice(kind.length + 1), created }))
+      .map(([k, item]) => {
+        const id = k.slice(5);
+        const created = typeof item === "number" ? item : (item.created ?? 0);
+        const saved = typeof item !== "number" && item.kind === "container" && !live.has(id) ? item : undefined;
+        return { id, created, saved };
+      })
       .toSorted((a, b) => b.created - a.created);
   }
 
@@ -61,7 +355,7 @@ export class User extends DurableObject<Env> {
   }
 }
 
-export class Key extends DurableObject<Env> {
+export class Key extends DurableObject {
   kv = this.ctx.storage.kv;
 
   bind(user: string | null) {

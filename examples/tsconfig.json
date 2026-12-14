@@ -1,14 +1,8 @@
 {
+  "extends": "../tsconfig.json",
   "compilerOptions": {
-    "target": "esnext",
-    "module": "esnext",
-    "moduleResolution": "bundler",
-    "strict": true,
-    "noEmit": true,
-    "skipLibCheck": true,
-    "allowImportingTsExtensions": true,
-    "types": [],
+    "types": ["bun"],
     "lib": ["esnext", "dom", "dom.iterable"]
   },
-  "include": ["effect-ui"]
+  "include": ["effect-ui", "serve.ts", "lifecycle.ts", "council.ts", "openai-login.ts"]
 }
