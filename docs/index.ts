@@ -32,6 +32,8 @@ const cover = (body: string) => {
   });
 };
 
+const favicon = await Bun.file(`${dir}/olo.svg`).text();
+const logo = favicon.replace(/<style>.*?<\/style>/u, "");
 const reflection = `<script>
 for (const display of document.querySelectorAll(".agent")) {
   display.onpointermove = event => display.style.setProperty("--x", event.offsetX / display.offsetWidth);
@@ -41,6 +43,7 @@ for (const display of document.querySelectorAll(".agent")) {
 const layout = (title: string, content: string, kind: "cover" | "reading" | "login") => `<!doctype html>
 <html lang="en" class="${kind}">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>${Bun.escapeHTML(title)} · ${kind === "login" ? "olo" : "Docs"}</title>
 ${kind === "login" ? '<meta name="robots" content="noindex">' : '<link rel="alternate" type="text/markdown" href="index.md">'}<link rel="describedby" href="/llms.txt">
 <link rel="icon" href="/docs/olo.svg">
@@ -48,9 +51,9 @@ ${kind === "login" ? '<meta name="robots" content="noindex">' : '<link rel="alte
 ${kind === "cover" ? '<link rel="preload" href="/docs/marks/doto.woff2" as="font" type="font/woff2" crossorigin>' : ""}
 <link rel="stylesheet" href="/docs/style.css">
 <header>
-  <a href="/" class="logo" aria-label="olo"></a>
+  <a href="/" class="logo" aria-label="olo">${logo}</a>
   <a href="/docs/olo/">Docs</a>
-  ${kind === "login" ? "" : '<a href="/login/">Account</a>'}
+  <a href="/login/"${kind === "login" ? ' aria-current="page"' : ""}>Account</a>
 </header>
 <main>${content}</main>
 ${kind === "cover" ? reflection : ""}

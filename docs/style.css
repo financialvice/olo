@@ -52,13 +52,11 @@ header {
 .logo {
   margin-right: auto;
 }
-.logo::before {
-  content: "";
+.logo svg {
   display: block;
   width: 55px;
   height: 28px;
-  background: light-dark(var(--black), var(--amber));
-  mask: url(olo.svg) center/contain no-repeat;
+  stroke: light-dark(var(--black), var(--amber));
 }
 header a {
   padding: 0.75rem 0.25rem;
