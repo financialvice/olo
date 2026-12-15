@@ -103,9 +103,7 @@ export const observe = (serve: (req: Request) => Promise<Response>) => async (re
     log(level, "http.request", { status, duration_ms: Date.now() - start });
     if (status === 101) return response;
     const result = new Response(response.body, response);
-    if (fields.operation === "auth.verify" || fields.operation === "keys.mint") {
-      result.headers.set("cache-control", "no-store");
-    }
+    if (!result.headers.has("cache-control")) result.headers.set("cache-control", "no-store");
     result.headers.set(result.headers.has("x-request-id") ? "x-olo-request-id" : "x-request-id", requestId);
     return result;
   });

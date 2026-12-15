@@ -1,101 +1,454 @@
-<form id="login" method="post">
+<form id="entry" data-auth="$AUTH" hidden method="post">
   <h1>Sign in to olo</h1>
-  <label>
-    Email
-    <input id="email" type="email" required maxlength="254" autocomplete="email" autofocus />
-  </label>
-  <section hidden>
-    <label>
-      8-digit code
+  <label id="address">Email<input id="email" type="email" maxlength="254" autocomplete="email" required /></label>
+  <div id="verify" hidden>
+    <p>We sent a six-digit code to <strong id="recipient"></strong>.</p>
+    <label
+      >Sign-in code
       <input
         id="code"
         inputmode="numeric"
-        maxlength="8"
-        pattern="[0-9]{8}"
+        maxlength="6"
+        pattern="[0-9]{6}"
         autocomplete="one-time-code"
-        disabled
         required
+        disabled
       />
     </label>
-    <label>Key name <input id="label" placeholder="Browser" maxlength="80" autocomplete="off" /></label>
-  </section>
-  <button id="submit">Email me a code</button>
-  <a href="/login/" hidden>Start over</a>
+  </div>
+  <label id="private" hidden
+    >Owner or API key<input type="password" id="token" required disabled autocomplete="current-password"
+  /></label>
+  <button class="primary" id="submit">Email me a code</button>
+  <button class="text" id="again" type="button" hidden>Start over</button>
 </form>
-<section id="issued" hidden>
-  <h1>Your API key</h1>
-  <p>This key gives full access to your account. Save it now. You’ll only see it once.</p>
-  <input id="key" type="text" aria-label="API key" readonly autocomplete="off" />
-  <button id="copy" type="button">Copy key</button>
-  <a href="/openapi.json">OpenAPI ↗</a>
-</section>
-<p role="status"></p>
-<script>
-  const get = (selector) => document.querySelector(selector);
-  const form = get("#login"),
-    email = get("#email"),
-    code = get("#code"),
-    submit = get("#submit");
-  const statusLine = get("[role=status]");
-  let id;
-  form.onsubmit = async (event) => {
-    event.preventDefault();
-    if (submit.disabled) return;
-    submit.disabled = true;
-    statusLine.textContent = "";
-    const title = submit.textContent;
-    submit.textContent = id ? "Signing in…" : "Sending…";
-    email.readOnly = true;
+<div id="account" hidden>
+  <div class="bar">
+    <div>
+      <h1>Connections</h1>
+      <span id="identity"></span>
+    </div>
+    <button id="logout">Sign out</button>
+  </div>
+  <div class="groups">
+    <section>
+      <h2>Agents</h2>
+      <div id="agents"></div>
+    </section>
+    <section>
+      <h2>Compute &amp; storage</h2>
+      <div id="cloud"></div>
+    </section>
+  </div>
+  <section>
+    <div class="bar">
+      <h2>API keys</h2>
+      <button id="mint">Create key</button>
+    </div>
+    <div id="keys"></div>
+  </section>
+  <footer><button class="text" id="install">Install the CLI</button><a href="/openapi.json">OpenAPI ↗</a></footer>
+</div>
+<p role="status" id="status">Opening olo…</p>
+<template id="row">
+  <button class="row">
+    <img alt="" width="30" height="30" /><span><b></b><small></small></span><span class="action"></span>
+  </button>
+</template>
+<dialog aria-labelledby="title">
+  <button class="text" id="close" aria-label="Close">×</button>
+  <h2 id="title"></h2>
+  <div id="content"></div>
+  <p id="notice" role="status"></p>
+</dialog>
+<template id="command">
+  <div class="copy"><code></code><button type="button">Copy</button></div>
+</template>
+<template id="cloudflare">
+  <p>
+    <a
+      href="https://deploy.workers.cloudflare.com/?url=https://github.com/financialvice/olo"
+      target="_blank"
+      rel="noopener"
+      >Deploy to Cloudflare ↗</a
+    >
+    or link your private olo Worker.
+  </p>
+  <form method="post">
+    <label
+      >Worker URL<input
+        type="url"
+        name="url"
+        required
+        autocomplete="off"
+        placeholder="https://olo-personal.you.workers.dev"
+    /></label>
+    <label>Owner key<input type="password" name="key" required autocomplete="off" placeholder="OLO_OWNER_KEY" /></label>
+    <button class="text" type="button" id="generate">Generate &amp; copy owner key</button>
+    <p>
+      Set <code>OLO_OWNER_KEY</code> when deploying. Your browser sends it directly to your Worker. The hosted API gets
+      a separate key for Containers and R2.
+    </p>
+    <button class="primary">Connect Cloudflare</button>
+  </form>
+</template>
+<template id="credential">
+  <form method="post">
+    <label><span></span><input type="password" name="key" autocomplete="off" required /></label>
+    <label hidden
+      >Region<select name="region">
+        $REGIONS
+      </select></label
+    >
+    <p></p>
+    <button class="primary"></button>
+  </form>
+</template>
+<script type="module">
+  const $ = (selector) => document.querySelector(selector);
+  const copyOf = (id) => $(id).content.firstElementChild.cloneNode(true);
+  const element = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+  const hosted = $("#entry").dataset.auth === "email";
+  const modal = $("dialog"),
+    content = $("#content");
+  let auth, me, challenge, accounts, providers, keys;
+  async function request(path, method = "GET", body, remote) {
+    const key = remote?.key ?? auth;
+    const response = await fetch((remote?.url ?? "") + path, {
+      method,
+      redirect: "error",
+      credentials: remote ? "omit" : "same-origin",
+      headers: {
+        ...(key && { authorization: "Bearer " + key }),
+        ...(body && { "content-type": "application/json" }),
+      },
+      body: JSON.stringify(body),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      if (!remote && me && response.status === 401) location.reload();
+      throw new Error(
+        result?.error === "unauthorized"
+          ? "Check your key and try again."
+          : result?.error || "Request failed. Try again."
+      );
+    }
+    return result;
+  }
+
+  function run(button, fn) {
+    const target = $(modal.open ? "#notice" : "#status");
+    target.textContent = "";
+    button.disabled = true;
+    return fn()
+      .catch((error) => {
+        target.textContent = error.name === "TypeError" ? "Couldn’t reach the service. Try again." : error.message;
+      })
+      .finally(() => (button.disabled = false));
+  }
+  function open(title) {
+    content.replaceChildren();
+    delete modal.dataset.waiting;
+    $("#notice").textContent = "";
+    $("#title").textContent = title;
+    modal.showModal();
+  }
+  $("#close").onclick = () => modal.close();
+  modal.onclose = () => {
+    content.replaceChildren();
+    $("#notice").textContent = "";
+  };
+  async function copy(button, value) {
     try {
-      const payload = id
-        ? { id, code: code.value.trim(), name: get("#label").value.trim() || "Browser" }
-        : { email: email.value.trim() };
-      const response = await fetch(id ? "/auth/verify" : "/auth/code", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-        redirect: "error",
-      });
-      const result = await response.json();
-      if (!response.ok) {
-        statusLine.textContent = result.error;
-        if (id) code.select();
-        return;
-      }
-      if (!id) {
-        id = result.id;
-        code.disabled = false;
-        get("form section").hidden = get("form a").hidden = false;
-        get("h1").textContent = "Check your email";
-        code.focus();
-        return;
-      }
-      form.remove();
-      get("#issued").hidden = false;
-      get("#key").value = result.key;
-      get("#copy").focus();
+      await navigator.clipboard.writeText(value);
+      const label = button.textContent;
+      if (label === "Copied") return;
+      button.textContent = "Copied";
+      setTimeout(() => (button.textContent = label), 1600);
     } catch {
-      statusLine.textContent = "Couldn’t reach Olo. Try again.";
-    } finally {
-      email.readOnly = Boolean(id);
-      submit.textContent = id ? "Get API key" : title;
-      submit.disabled = false;
+      if (button.id === "generate") {
+        const key = $("#content input[name=key]");
+        key.focus();
+        key.select();
+        $("#notice").textContent = "Copy the selected owner key and save it somewhere safe.";
+        return;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(button.previousElementSibling);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+      $("#notice").textContent = "Select the text and copy it manually.";
+    }
+  }
+  function command(value) {
+    const row = copyOf("#command");
+    row.firstElementChild.textContent = value;
+    const button = row.lastElementChild;
+    button.onclick = () => copy(button, value);
+    content.append(row);
+  }
+  function install() {
+    content.append(element("p", "Install or update olo in your terminal."));
+    command(`curl -fsSL ${location.origin}/install | bash`);
+    if (!hosted) command("olo connect");
+  }
+  $("#install").onclick = () => {
+    open("Install the CLI");
+    install();
+  };
+  function remove(label, path, detail) {
+    const button = element("button", label);
+    button.className = "danger";
+    button.onclick = () => {
+      if (confirm(`${label}? ${detail}`))
+        run(button, async () => {
+          await request(path, "DELETE");
+          await refresh();
+          modal.close();
+        });
+    };
+    return button;
+  }
+
+  async function attach(url, key) {
+    url = url.replace(/\/$/, "");
+    if (!/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url) || url === location.origin) {
+      throw new Error("Enter the https:// address of a separate private Worker on workers.dev.");
+    }
+    const worker = { url, key };
+    const grant = await request("/keys", "POST", { name: "olo · " + location.host, scope: "cloudflare" }, worker);
+    if (!grant?.key || !grant.id) throw new Error("Check the address of your private olo Worker.");
+    try {
+      await request("/providers/cloudflare", "PUT", { url, apiKey: grant.key });
+    } catch (error) {
+      await request("/keys/" + grant.id, "DELETE", undefined, worker).catch(() => {
+        throw new Error("Connection failed. Revoke the new key on your private Worker.");
+      });
+      throw error;
+    }
+  }
+  const services = [
+    ["codex", "Codex", "OpenAI", "openai"],
+    ["claude", "Claude Code", "Anthropic"],
+    ["agy", "Antigravity", "Google", "antigravity"],
+    ["cloudflare", "Cloudflare", "Containers & R2"],
+    ["archil", "Archil", "Sandboxes & disks"],
+    ["e2b", "E2B", "Sandboxes"],
+  ];
+  function connect(id, name, linked, agent) {
+    open(name);
+    const cloud = providers.includes("cloudflare");
+    if (agent) {
+      const instruction = hosted
+        ? `Use the olo CLI signed in as ${me.email}. Run this, then return here.`
+        : "Connect your CLI to this Worker, then run this in your terminal.";
+      content.append(element("p", instruction));
+      command("olo login " + id);
+      const button = element("button", "Install the CLI");
+      button.className = "text";
+      button.onclick = () => {
+        button.remove();
+        install();
+      };
+      content.append(button);
+      if (!linked.includes(id)) {
+        modal.dataset.waiting = id;
+        if (id !== "claude") {
+          const check = element("button", "Check connection");
+          check.className = "primary";
+          check.onclick = () =>
+            run(check, async () => {
+              await refresh();
+              if (modal.open) $("#notice").textContent = "Finish signing in with the CLI, then try again.";
+            });
+          content.append(check);
+        }
+      }
+    }
+    if (id === "cloudflare") {
+      content.append($("#cloudflare").content.cloneNode(true));
+      $("#generate").onclick = (event) => {
+        const input = $("#content input[name=key]");
+        input.value ||= crypto.getRandomValues(new Uint8Array(32)).toHex();
+        copy(event.currentTarget, input.value);
+      };
+    } else if (id === "claude" || !agent) {
+      const form = copyOf("#credential");
+      if (agent) {
+        content.append(element("p", "Or use a setup token from Claude Code."));
+        command("claude setup-token");
+      } else {
+        const link = element("a", "Get an " + name + " key ↗");
+        link.href = id === "archil" ? "https://console.archil.com/" : "https://console.e2b.dev/?tab=keys";
+        link.target = "_blank";
+        link.rel = "noopener";
+        content.append(link);
+      }
+      form.querySelector("span").textContent = agent ? "Setup token" : "API key";
+      form.querySelector("label[hidden]").hidden = id !== "archil";
+      form.querySelector("button").textContent = (linked.includes(id) ? "Update " : "Connect ") + name;
+      form.querySelector("p").textContent = agent
+        ? cloud
+          ? "Olo will verify this token with one short cloud turn."
+          : "Olo can save this token now and check it once you connect Cloudflare."
+        : cloud
+          ? "Olo will check and save this key."
+          : "Connect Cloudflare for file storage before starting a cloud host.";
+      content.append(form);
+    }
+    const form = $("#content form");
+    if (form)
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        run(event.submitter, async () => {
+          const { key, url, region } = Object.fromEntries(new FormData(form));
+          const value = key.trim();
+          if (!value) throw new Error("Enter a key.");
+          if (id === "cloudflare") await attach(url.trim(), value);
+          else if (id === "claude")
+            await request("/accounts/claude" + (cloud ? "?verify=true" : ""), "PUT", {
+              harness: id,
+              env: { CLAUDE_CODE_OAUTH_TOKEN: value },
+            });
+          else await request("/providers/" + id, "PUT", { apiKey: value, ...(id === "archil" && { region }) });
+          form.reset();
+          await refresh();
+          modal.close();
+        });
+      };
+    for (const account of linked) {
+      const path = agent ? "/accounts/" : "/providers/";
+      const detail = agent
+        ? "Running agents may retain access until stopped."
+        : "This removes the saved connection. Revoke the key with the provider to invalidate it.";
+      const label = id === account ? name : `${name} (${account})`;
+      content.append(remove("Disconnect " + label, path + account, detail));
+    }
+  }
+  function render() {
+    $("#identity").textContent = me.email;
+    for (const id of ["#keys", "#agents", "#cloud"]) $(id).replaceChildren();
+    for (const [id, name, description, icon = id] of services) {
+      const agent = ["codex", "claude", "agy"].includes(id);
+      const linked = agent
+        ? accounts.filter((a) => a.harness === id).map((a) => a.name)
+        : providers.filter((p) => p === id);
+      const row = copyOf("#row");
+      row.querySelector("img").src = "/docs/marks/" + icon + ".svg";
+      row.querySelector("b").textContent = name;
+      row.querySelector("small").textContent = description;
+      row.querySelector(".action").textContent = linked.length ? "Connected" : "Connect";
+      row.classList.toggle("connected", linked.length > 0);
+      if (me.owner && id === "cloudflare") {
+        row.querySelector(".action").textContent = "Included";
+        row.disabled = true;
+      }
+      row.onclick = () => connect(id, name, linked, agent);
+      $(agent ? "#agents" : "#cloud").append(row);
+    }
+    for (const key of keys.toReversed()) {
+      const item = element("div", "");
+      item.className = "key bar";
+      const title = key.name || "API key";
+      const label = element("span", title);
+      const scope = key.scope === "cloudflare" ? "Containers & R2" : "Full access";
+      label.append(
+        element("small", `${key.id.slice(0, 8)} · ${scope} · ${new Date(key.created).toLocaleDateString()}`)
+      );
+      const revoke = remove("Revoke", "/keys/" + key.id, `This stops access for ${title} (${key.id.slice(0, 8)}).`);
+      item.append(label, revoke);
+      $("#keys").append(item);
+    }
+    if (!keys.length) $("#keys").append(element("p", "Create a key when an app needs access to your account."));
+    $("#account").hidden = false;
+    $("#entry").hidden = true;
+    if (modal.open && accounts.some((a) => a.name === modal.dataset.waiting && a.harness === a.name)) modal.close();
+  }
+  async function refresh() {
+    [accounts, providers, keys] = await Promise.all(["/accounts", "/providers", "/keys"].map((path) => request(path)));
+    render();
+  }
+  $("#mint").onclick = (event) =>
+    run(event.currentTarget, async () => {
+      const { key } = await request("/keys", "POST", {});
+      open("Your API key");
+      content.append(element("p", "This key gives full access to your account. Save it now. You’ll only see it once."));
+      command(key);
+      await refresh();
+    });
+  $("#logout").onclick = (event) =>
+    run(event.currentTarget, async () => {
+      if (hosted) await request("/auth/session", "DELETE");
+      location.reload();
+    });
+
+  function entry() {
+    $("#entry").hidden = false;
+    $("#private").hidden = hosted;
+    $("#token").disabled = hosted;
+    $("#address").hidden = !hosted;
+    $("#email").disabled = !hosted;
+    if (!hosted) $("#submit").textContent = "Sign in";
+    $(hosted ? "#email" : "#token").focus();
+  }
+  $("#again").onclick = () => location.reload();
+  $("#code").onpaste = (event) => {
+    const value = event.clipboardData.getData("text").replace(/[ -]/g, "");
+    if (/^\d{6}$/.test(value)) {
+      event.preventDefault();
+      $("#code").value = value;
     }
   };
-  get("#copy").onclick = async () => {
-    const key = get("#key");
-    try {
-      await navigator.clipboard.writeText(key.value);
-      get("#copy").textContent = "Copied";
-    } catch {
-      key.select();
-      statusLine.textContent = "Copy the selected key.";
-    }
+  $("#entry").onsubmit = (event) => {
+    event.preventDefault();
+    run($("#submit"), async () => {
+      const email = $("#email").value.trim();
+      if (hosted && !challenge) {
+        challenge = await request("/auth/code", "POST", { email });
+        $("#address").hidden = true;
+        $("#entry h1").textContent = "Check your email";
+        $("#recipient").textContent = email;
+        $("#verify").hidden = $("#again").hidden = $("#code").disabled = false;
+        $("#submit").textContent = "Sign in";
+        $("#code").focus();
+        return;
+      }
+      if (hosted) {
+        $("#code").select();
+        me = await request("/auth/session", "POST", { id: challenge.id, code: $("#code").value, email });
+      } else {
+        auth = $("#token").value.trim();
+        await request("/keys");
+        me = { email: location.host, owner: true };
+      }
+      $("#entry").reset();
+      await refresh();
+    });
   };
   window.onpagehide = () => {
-    get("#key").value = "";
+    auth = null;
+    modal.close();
+    content.replaceChildren();
+    $("#entry").reset();
   };
   window.onpageshow = (event) => {
     if (event.persisted) location.reload();
   };
+  window.onfocus = async () => {
+    if (!me) return;
+    try {
+      if (hosted && (await request("/auth/session"))?.email !== me.email) return location.reload();
+      await refresh();
+    } catch {
+      $("#status").textContent = "Couldn’t refresh connections. Reload to try again.";
+    }
+  };
+  try {
+    me = hosted && (await request("/auth/session"));
+    if (me) await refresh();
+    else entry();
+    $("#status").textContent = "";
+  } catch {
+    $("#status").textContent = "Couldn’t load your account. Reload to try again.";
+  }
 </script>

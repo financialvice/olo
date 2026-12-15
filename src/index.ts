@@ -1,3 +1,4 @@
+import { REGIONS } from "@distilled.cloud/archil/Credentials";
 import { env, exports as objects } from "cloudflare:workers";
 import {
   Array,
@@ -20,7 +21,7 @@ import {
   HttpServerResponse,
   Multipart,
 } from "effect/http";
-import { HttpApiBuilder, HttpApiError } from "effect/http-api";
+import { HttpApiBuilder, HttpApiError, HttpApiSecurity } from "effect/http-api";
 
 import llms from "../docs/dist/llms.txt";
 import {
@@ -43,11 +44,13 @@ import {
 } from "./api.ts";
 import type { Exec } from "./api.ts";
 import { bucket, cloudflare, connectFirst, resources } from "./cloud/cloudflare.ts";
+import { compute } from "./cloud/compute.ts";
 import { publish } from "./cloud/storage.ts";
 import { hostSettings, unknownResult } from "./host.ts";
 import installer from "./install.txt";
 import { annotate, observe, requestDetails, report } from "./observability.ts";
 import { resource } from "./openai.ts";
+import { sessionLifetime } from "./users.ts";
 import type { Attachment } from "./users.ts";
 import { attempt, quote, scoped, sha256, transient } from "./util.ts";
 
@@ -78,17 +81,38 @@ const backoff = Schedule.exponential(200).pipe(
   Schedule.tap(({ attempt: retry }) => Effect.sync(() => annotate({ retry })))
 );
 const retryRpc = <A>(run: () => PromiseLike<A>) => attempt(run).pipe(Effect.retry(backoff), Effect.mapError(failure));
+const cookie = HttpApiSecurity.apiKey({ in: "cookie", key: "__Host-olo" });
+const setSession = (secret: string) =>
+  HttpApiBuilder.securitySetCookie(cookie, secret, {
+    path: "/",
+    sameSite: "strict",
+    maxAge: secret ? sessionLifetime : 0,
+  });
+const sameOrigin = (req: HttpServerRequest.HttpServerRequest) =>
+  req.headers["sec-fetch-site"] === "same-origin" &&
+  (req.headers.origin === undefined || req.headers.origin === new URL(req.originalUrl).origin);
+const readAuth = <A>(read: () => PromiseLike<A>) =>
+  attempt(read).pipe(Effect.retry(backoff), Effect.mapError(internal));
+const browser = (secret: string) => objects.Key.getByName(`session:${secret}`);
+const currentSession = (req: HttpServerRequest.HttpServerRequest) => {
+  const secret = req.cookies[cookie.key];
+  return env.MAIL && secret?.length === 36 && sameOrigin(req)
+    ? readAuth(async () => await browser(secret).session())
+    : Effect.succeed(null);
+};
 const bearer: (typeof Auth.Service)["bearer"] = Effect.fn("Auth.bearer")(function* bearer(app, { credential }) {
   const key = Redacted.value(credential);
-  if (!key) return yield* unauthorized;
+  if (!key) {
+    const req = yield* HttpServerRequest.HttpServerRequest;
+    const session = req.headers.authorization === undefined ? yield* currentSession(req) : null;
+    if (!session) return yield* unauthorized;
+    return yield* Effect.provideService(app, Principal, session.user);
+  }
   const hash = yield* Effect.promise(async () => await sha256(key));
   const user =
     !env.MAIL && (yield* Effect.promise(ownerHash)) === hash
       ? env.OWNER
-      : yield* attempt(async () => await objects.Key.getByName(hash).user()).pipe(
-          Effect.retry(backoff),
-          Effect.mapError(internal)
-        );
+      : yield* readAuth(async () => await objects.Key.getByName(hash).user());
   if (user === null) return yield* unauthorized;
   return yield* Effect.provideService(app, Principal, user);
 });
@@ -211,6 +235,7 @@ const keys = HttpApiBuilder.group(Api, "keys", (h) =>
 const PublicLimitLive = Layer.succeed(PublicLimit, (app, { group }) =>
   Effect.gen(function* limit() {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    if (group.identifier === "auth" && request.method !== "POST") return yield* app;
     const key = `${group.identifier}:${request.headers["cf-connecting-ip"] ?? "local"}`;
     const { success } = yield* Effect.tryPromise({
       try: async () => await env.FEEDBACK_LIMIT.limit({ key }),
@@ -222,6 +247,17 @@ const PublicLimitLive = Layer.succeed(PublicLimit, (app, { group }) =>
 );
 const authRpc = <A>(run: () => PromiseLike<A>) => attempt(run).pipe(Effect.mapError(internal));
 const codes = () => objects.Key.getByName("login");
+const userId = async (email: string) => (email === env.OWNER ? email : await sha256(email));
+const badCode = Unauthorized.make({ error: "Invalid or expired sign-in code." });
+const verify = Effect.fnUntraced(function* verify({ id, code }: { id: string; code: string }, email?: string) {
+  if (!env.MAIL) return yield* invalid("This server uses a key. Run olo connect.");
+  const user = yield* authRpc(
+    async () =>
+      await codes().consume(id, await sha256(id + code), email === undefined ? undefined : await userId(email))
+  );
+  if (user === null) return yield* badCode;
+  return user;
+});
 const login = HttpApiBuilder.group(Api, "auth", (h) =>
   h.handleAll({
     code: ({ payload, request }) =>
@@ -229,8 +265,8 @@ const login = HttpApiBuilder.group(Api, "auth", (h) =>
         if (!env.MAIL) return yield* invalid("This server uses a key. Run olo connect.");
         const email = payload.email.toLowerCase();
         const id = crypto.randomUUID();
-        const code = String(Number.parseInt(crypto.randomUUID().slice(0, 8), 16) % 100_000_000).padStart(8, "0");
-        const user = email === env.OWNER ? email : yield* Effect.promise(async () => await sha256(email));
+        const code = String(Number.parseInt(crypto.randomUUID().slice(0, 8), 16) % 1_000_000).padStart(6, "0");
+        const user = yield* Effect.promise(async () => await userId(email));
         const ip = request.headers["cf-connecting-ip"] ?? "local";
         const reserved = yield* authRpc(
           async () => await codes().reserve(id, user, await sha256(ip), await sha256(id + code))
@@ -254,12 +290,29 @@ Only enter this code where you requested it. If you didn't request a code, ignor
         });
         return { id };
       }),
-    verify: ({ payload: { id, code, name } }) =>
-      Effect.gen(function* verify() {
-        if (!env.MAIL) return yield* invalid("This server uses a key. Run olo connect.");
-        const user = yield* authRpc(async () => await codes().consume(id, await sha256(id + code)));
-        if (user === null) return yield* Unauthorized.make({ error: "Invalid or expired sign-in code." });
-        return yield* authRpc(async () => await objects.User.getByName(user).mint(user, name));
+    verify: ({ payload }) =>
+      verify(payload).pipe(
+        Effect.flatMap((user) => authRpc(async () => await objects.User.getByName(user).mint(user, payload.name)))
+      ),
+    session: ({ request }) =>
+      currentSession(request).pipe(Effect.map((s) => s && { email: s.email, owner: s.user === env.OWNER })),
+    signIn: ({ payload, request }) =>
+      Effect.gen(function* signIn() {
+        if (!sameOrigin(request)) return yield* unauthorized;
+        const email = payload.email.toLowerCase();
+        const user = yield* verify(payload, email);
+        const secret = crypto.randomUUID();
+        yield* authRpc(async () => await browser(secret).signIn(user, email));
+        yield* setSession(secret);
+        return { email, owner: user === env.OWNER };
+      }),
+    signOut: ({ request }) =>
+      Effect.gen(function* signOut() {
+        if (!sameOrigin(request)) return yield* unauthorized;
+        const secret = request.cookies[cookie.key];
+        if (secret?.length === 36) yield* authRpc(async () => await browser(secret).signOut());
+        yield* setSession("");
+        return { ok: true };
       }),
   })
 );
@@ -340,9 +393,23 @@ const accounts = HttpApiBuilder.group(Api, "accounts", (h) =>
       Effect.gen(function* list() {
         const t = yield* tenant;
         const names = yield* retryRpc(async () => await t.index.accounts());
-        return yield* Effect.forEach(names, (name) => info(t, name), { concurrency: 8 });
+        return yield* Effect.forEach(
+          names,
+          (name) =>
+            info(t, name).pipe(
+              Effect.asSome,
+              Effect.catchTag("Missing", () => Effect.succeedNone)
+            ),
+          { concurrency: 8 }
+        ).pipe(Effect.map(Array.getSomes));
       }),
     get: ({ params }) => tenant.pipe(Effect.flatMap((t) => info(t, params.name))),
+    remove: ({ params: { name } }) =>
+      call(async (t) => {
+        await t.account(name).remove();
+        await t.index.accounts(name, true);
+        return { ok: true };
+      }),
     check: ({ params: { name } }) => call(async (t) => await t.account(name).check(await requireCloud(t), name)),
     put: ({ params: { name }, payload: a, query }) =>
       Effect.gen(function* put() {
@@ -398,15 +465,22 @@ const environments = HttpApiBuilder.group(Api, "environments", (h) =>
     providers: () => repeatable(async (t) => await t.index.providers()),
     connect: ({ params, payload }) =>
       call(async (t) => {
-        if (params.provider === "cloudflare") {
+        const { provider } = params;
+        if (payload.region !== undefined && (provider !== "archil" || !Object.hasOwn(REGIONS, payload.region))) {
+          throw new Invalid({ error: `Only Archil takes a region. Choose ${Object.keys(REGIONS).join(", ")}.` });
+        }
+        if ((provider === "cloudflare") !== (payload.url !== undefined)) {
+          throw new Invalid({ error: "Only Cloudflare requires a Worker URL." });
+        }
+        if (provider === "cloudflare") {
           if (t.user === env.OWNER) {
             throw new Conflict({ error: "This deployment already uses your Cloudflare account." });
           }
           await cloudflare(payload).check();
-        }
-        await t.index.provider(params.provider, payload);
+        } else await compute(provider, payload).check();
+        await t.index.setProvider(provider, payload);
       }).pipe(acknowledge),
-    disconnect: ({ params }) => call(async (t) => await t.index.provider(params.provider, null)).pipe(acknowledge),
+    disconnect: ({ params }) => call(async (t) => await t.index.setProvider(params.provider, null)).pipe(acknowledge),
   })
 );
 const files = HttpApiBuilder.group(Api, "files", (h) =>

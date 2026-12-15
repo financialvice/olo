@@ -178,6 +178,13 @@ export class Account extends DurableObject {
     return this.info();
   }
 
+  remove() {
+    this.kv.delete("account");
+    this.kv.delete("login");
+    this.kv.delete("models");
+    this.kv.put("revision", crypto.randomUUID());
+  }
+
   requireHarness(name: string, harness: HarnessName) {
     const actual = this.account.harness;
     if (actual !== harness) throw new Invalid({ error: `account ${name} is for ${actual}` });

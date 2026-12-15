@@ -2,6 +2,7 @@ import {
   createSandbox as createArchil,
   deleteSandbox as deleteArchil,
   getSandbox as getArchil,
+  listSandboxes as listArchil,
   setSandboxTimeout as renewArchil,
   Process as ArchilProcess,
   fromApiKey as archil,
@@ -21,6 +22,7 @@ import {
   createSandbox as createE2b,
   deleteSandbox as deleteE2b,
   getSandbox as getE2b,
+  listSandboxes as listE2b,
   setSandboxTimeout,
 } from "@distilled.cloud/e2b/sandboxes";
 import type { E2BOpContext } from "@distilled.cloud/e2b/sandboxes";
@@ -161,6 +163,22 @@ export const compute = (provider: Provider, key: ProviderKey) => {
     );
   const { name, image: source, launch, missing, renew, destroy } = providers[provider];
   return {
+    check: async () => {
+      if (provider === "daytona") return;
+      await Unify.unify(provider === "archil" ? listArchil({}) : listE2b({ limit: 1 })).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.mapError(
+          ({ _tag }) =>
+            new Conflict({
+              error:
+                _tag === "Unauthorized" || _tag === "Forbidden"
+                  ? `${name} rejected the key. Check its permissions.`
+                  : `Could not verify ${name} (${_tag}). Try again.`,
+            })
+        ),
+        run
+      );
+    },
     launch: async (cmd: string, allocated: Allocate, settings: Environment) =>
       await Unify.unify(launch(cmd, allocated, settings)).pipe(
         Effect.catchTag(

@@ -375,7 +375,9 @@ export const Email = Schema.String.check(
   Schema.isMaxLength(254),
   Schema.isPattern(/^[a-z0-9._%+'-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu)
 );
-export const Code = Schema.String.check(Schema.isPattern(/^\d{8}$/u));
+export const Code = Schema.String.check(Schema.isPattern(/^\d{6}$/u));
+const proof = { id: challenge, code: Code };
+const session = Schema.Struct({ email: Email, owner: Schema.Boolean });
 const Login = HttpApiGroup.make("auth")
   .annotate(OpenApi.Description, "Hosted sign-up and sign-in. Private deployments use the owner key.")
   .add(
@@ -384,16 +386,28 @@ const Login = HttpApiGroup.make("auth")
         email: Email,
       }),
       success: Schema.Struct({ id: challenge }),
-    }).annotate(OpenApi.Summary, "Email an eight-digit code valid for ten minutes"),
+    }).annotate(OpenApi.Summary, "Email a six-digit code valid for ten minutes"),
     Endpoint.post("verify", "/auth/verify", {
       payload: Schema.Struct({
-        id: challenge,
-        code: Code,
+        ...proof,
         name: optional(Schema.String.check(Schema.isMaxLength(80))),
       }),
       success: issuedKey,
       error: Unauthorized,
-    }).annotate(OpenApi.Summary, "Exchange the request ID and code for a revocable bearer key")
+    }).annotate(OpenApi.Summary, "Exchange the request ID and code for a revocable bearer key"),
+    Endpoint.post("signIn", "/auth/session", {
+      payload: Schema.Struct({ ...proof, email: Email }),
+      success: session,
+      error: Unauthorized,
+    }).annotate(OpenApi.Summary, "Start a 30-day browser session on this origin"),
+    Endpoint.get("session", "/auth/session", { success: Schema.NullOr(session) }).annotate(
+      OpenApi.Summary,
+      "Current browser sign-in or null"
+    ),
+    Endpoint.delete("signOut", "/auth/session", { success: ok, error: Unauthorized }).annotate(
+      OpenApi.Summary,
+      "Sign out this browser"
+    )
   )
   .middleware(Validate)
   .middleware(PublicLimit);
@@ -535,7 +549,11 @@ const Accounts = HttpApiGroup.make("accounts")
       },
       payload: Schema.Union([CodexLogin, Cred]),
       success: Account,
-    }).annotate(OpenApi.Summary, "Set a native login for all hosts")
+    }).annotate(OpenApi.Summary, "Set a native login for all hosts"),
+    Endpoint.delete("remove", "/accounts/:name", { params: name, success: ok }).annotate(
+      OpenApi.Summary,
+      "Forget a native login. Running processes may retain credentials."
+    )
   );
 const output = Schema.Struct({ code: Schema.Int, out: Schema.String }).annotate({
   identifier: "CommandResult",
@@ -567,7 +585,10 @@ const Environments = HttpApiGroup.make("environments")
       params: { provider },
       payload: credential,
       success: ok,
-    }).annotate(OpenApi.Summary, "Connect a compute provider. Cloudflare also supplies R2 storage"),
+    }).annotate(
+      OpenApi.Summary,
+      "Connect compute. Cloudflare includes R2. Archil and E2B create a matching environment if absent."
+    ),
     Endpoint.delete("disconnect", "/providers/:provider", {
       params: { provider },
       success: ok,

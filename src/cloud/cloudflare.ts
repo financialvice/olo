@@ -6,7 +6,7 @@ import type { Environment, ProviderKey } from "../api.ts";
 import { sha256 } from "../util.ts";
 
 export const connectFirst = () =>
-  new Conflict({ error: "Connect Cloudflare with olo connect cloudflare, or specify a paired host." });
+  new Conflict({ error: "Cloud storage needs Cloudflare. Run olo connect cloudflare." });
 export const cloudflare = (key?: ProviderKey) => {
   if (key?.url === undefined) throw connectFirst();
   const { url, apiKey } = key;

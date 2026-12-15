@@ -649,11 +649,7 @@ export class Host extends DurableObject {
       const { user, account, harness } = cliSession(Object.fromEntries(params));
       const owner = this.ctx.exports.Account.getByName(scoped(user, account));
       const cred = await owner.cli(harness);
-      if (cred.error !== undefined) {
-        this.bridges.get(id)?.send(JSON.stringify({ error: cred.error }));
-        this.bridges.get(id)?.close(1000);
-        return;
-      }
+      if (cred.error !== undefined) throw new Conflict({ error: cred.error });
       const dirs = await this.up(undefined, harness);
       const home = `${dirs.home}/cli-${await sha256(scoped(harness, account))}`;
       await this.files(home, cred.files ?? {});
@@ -669,7 +665,9 @@ export class Host extends DurableObject {
       }
     } catch (error) {
       report("cli.start_failed", error, { host: this.kv.get<string>("id") });
-      this.bridges.get(id)?.close(1011, "CLI start failed");
+      const ws = this.bridges.get(id);
+      ws?.send(JSON.stringify({ error: Schema.is(Conflict)(error) ? error.error : "CLI start failed" }));
+      ws?.close(1000);
     }
   }
 

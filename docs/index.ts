@@ -1,5 +1,7 @@
 import { readdirSync, rmSync } from "node:fs";
 
+import { REGIONS } from "@distilled.cloud/archil/Credentials";
+
 const { dir } = import.meta;
 const origin = "https://olo.clad-health.workers.dev";
 const hosted = Boolean(process.env.OLO_SENDER);
@@ -48,7 +50,7 @@ ${kind === "cover" ? '<link rel="preload" href="/docs/marks/doto.woff2" as="font
 <header>
   <a href="/" class="logo" aria-label="olo"></a>
   <a href="/docs/olo/">Docs</a>
-  ${hosted && kind !== "login" ? '<a href="/login/">Sign in</a>' : ""}
+  ${kind === "login" ? "" : '<a href="/login/">Account</a>'}
 </header>
 <main>${content}</main>
 ${kind === "cover" ? reflection : ""}
@@ -68,14 +70,26 @@ const site = async (url: string) => {
   }
 
   const links = ["- [Docs](/index.md)"];
-  if (hosted) {
-    const login = await Bun.file(`${dir}/../examples/login.html`).text();
-    pages.set("/login/index.html", layout("Sign in", login, "login"));
-    pages.set(
-      "/_headers",
-      "/login/*\n  X-Frame-Options: DENY\n  Content-Security-Policy: frame-ancestors 'none'; form-action 'none'\n  Referrer-Policy: no-referrer\n"
-    );
-  }
+  const template = await Bun.file(`${dir}/../examples/login.html`).text();
+  const login = template.replace("$AUTH", hosted ? "email" : "key").replace(
+    "$REGIONS",
+    Object.keys(REGIONS)
+      .map((region) => `<option>${region}</option>`)
+      .join("")
+  );
+  const script = /<script type="module">(?<body>[\s\S]*?)<\/script>/u.exec(login)?.groups?.body;
+  if (script === undefined) throw new Error("Missing portal script");
+  const hash = new Bun.CryptoHasher("sha256").update(script).digest("base64");
+  pages.set("/login/index.html", layout("Account", login, "login"));
+  pages.set(
+    "/_headers",
+    `/login/*
+  X-Frame-Options: DENY
+  Content-Security-Policy: default-src 'self'; script-src 'sha256-${hash}'; connect-src 'self' https://*.workers.dev; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'
+  Referrer-Policy: no-referrer
+  Cache-Control: no-store
+`
+  );
   for (const page of docs) {
     const nav = docs
       .map(

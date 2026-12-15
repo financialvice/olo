@@ -1,4 +1,3 @@
-import { REGIONS } from "@distilled.cloud/archil/Credentials";
 import { DurableObject } from "cloudflare:workers";
 import { Effect, Request, RequestResolver, Schema } from "effect";
 
@@ -86,31 +85,34 @@ export class User extends DurableObject {
     const names: Array<Provider> = ["cloudflare", "archil", "e2b", "daytona"];
     return names.filter((name) => (name === "cloudflare" && this.owner) || this.provider(name) !== undefined);
   }
-  provider(name: string, key?: ProviderKey | null) {
-    const field = `provider:${name}`;
-    if (key?.region !== undefined && (name !== "archil" || !Object.hasOwn(REGIONS, key.region))) {
-      throw new Invalid({ error: `Only Archil takes a region. Choose ${Object.keys(REGIONS).join(", ")}.` });
-    }
-    if (key !== undefined) {
-      if (name === "cloudflare" && this.owner) {
-        throw new Conflict({ error: "This account already owns the deployment’s Cloudflare resources." });
-      }
-      if (key !== null && (name === "cloudflare") !== (key.url !== undefined)) {
-        throw new Invalid({ error: "Only Cloudflare requires a Worker URL." });
-      }
-      const renewing = key?.url !== undefined && key.url === this.kv.get("storage");
-      if (
-        !renewing &&
-        [...this.kv.list<string>({ prefix: "using:" })].some(([, v]) => name === "cloudflare" || v === name)
-      ) {
-        throw new Conflict({ error: "provider in use" });
-      }
-      if (key?.url !== undefined && !renewing) this.useStorage(key.url);
-      if (key === null) this.kv.delete(field);
-      else this.kv.put(field, key);
-    }
-    const value = this.kv.get<ProviderKey | string>(field);
+  provider(name: string) {
+    const value = this.kv.get<ProviderKey | string>(`provider:${name}`);
     return typeof value === "string" ? { apiKey: value } : value;
+  }
+
+  setProvider(name: Provider, key: ProviderKey | null) {
+    if (name === "cloudflare" && this.owner) {
+      throw new Conflict({ error: "This account already owns the deployment’s Cloudflare resources." });
+    }
+    const renewing = key?.url !== undefined && key.url === this.kv.get("storage");
+    if (
+      !renewing &&
+      [...this.kv.list<string>({ prefix: "using:" })].some(([, v]) => name === "cloudflare" || v === name)
+    ) {
+      throw new Conflict({ error: "provider in use" });
+    }
+    const field = `provider:${name}`;
+    if (key === null) return this.kv.delete(field);
+    if (key.url !== undefined && !renewing) this.useStorage(key.url);
+    if (name === "archil" || name === "e2b") {
+      const env = this.kv.get<Environment>(`env:${name}`);
+      if (env && env.compute !== name) {
+        throw new Conflict({ error: `Environment ${name} already uses another provider` });
+      }
+      if (!env) this.setEnvironment(name, { compute: name });
+    }
+    this.kv.put(field, key);
+    return true;
   }
 
   private useStorage(url: string) {
@@ -326,10 +328,14 @@ export class User extends DurableObject {
     return [...rows].map(([, item]) => item);
   }
 
-  accounts(add?: string) {
+  accounts(name?: string, remove = false) {
     const names = this.kv.get<Array<string>>("accounts") ?? [];
-    if (add === undefined || names.includes(add)) return names;
-    const sorted = [...names, add].toSorted();
+    if (name === undefined) return names;
+    const next = new Set(names);
+    if (remove) next.delete(name);
+    else next.add(name);
+    if (next.size === names.length) return names;
+    const sorted = [...next].toSorted();
     this.kv.put("accounts", sorted);
     return sorted;
   }
@@ -412,13 +418,38 @@ interface Challenge {
   id: string;
   user: string;
   ip: string;
-  hash: string;
+  hash: string | null;
   time: number;
   remaining: number;
 }
 
+export const sessionLifetime = 30 * 86_400_000;
+interface Session {
+  user: string;
+  email: string;
+  expires: number;
+}
 export class Key extends DurableObject {
   kv = this.ctx.storage.kv;
+
+  async signIn(user: string, email: string) {
+    const expires = Date.now() + sessionLifetime;
+    this.kv.put("session", { user, email, expires } satisfies Session);
+    await this.ctx.storage.setAlarm(expires);
+  }
+
+  session() {
+    const value = this.kv.get<Session>("session");
+    return value && value.expires > Date.now() ? value : null;
+  }
+
+  async signOut() {
+    await this.ctx.storage.deleteAll();
+  }
+
+  override async alarm() {
+    await this.signOut();
+  }
 
   get challenges() {
     return (this.kv.get<Array<Challenge>>("codes") ?? []).filter((c) => Date.now() - c.time < 86_400_000);
@@ -428,7 +459,7 @@ export class Key extends DurableObject {
     const codes = this.challenges;
     const time = Date.now();
     if (codes.length >= 25) return "Daily sign-in email limit reached. Try again later.";
-    if (codes.some((c) => c.user === user && time - c.time < 60_000)) {
+    if (codes.some((c) => c.user === user && c.hash !== null && time - c.time < 60_000)) {
       return "Wait a minute before requesting another code.";
     }
     if (codes.filter((c) => (c.user === user || c.ip === ip) && time - c.time < 3_600_000).length >= 5) {
@@ -438,12 +469,13 @@ export class Key extends DurableObject {
     return null;
   }
 
-  consume(id: string, hash: string) {
+  consume(id: string, hash: string, user?: string) {
     const codes = this.challenges;
     const c = codes.find((item) => item.id === id);
-    if (!c || c.remaining === 0 || Date.now() - c.time >= 600_000) return null;
-    const valid = c.hash === hash;
-    c.remaining = valid ? 0 : c.remaining - 1;
+    if (!c || c.hash === null || c.remaining === 0 || Date.now() - c.time >= 600_000) return null;
+    const valid = c.hash === hash && (user === undefined || user === c.user);
+    if (valid) c.hash = null;
+    else c.remaining -= 1;
     this.kv.put("codes", codes);
     return valid ? c.user : null;
   }
